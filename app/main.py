@@ -1,7 +1,7 @@
 # Lesson 1: the smallest useful FastAPI app.
 #
-# Run it from the opnsense-mcp folder with:
-#   uvicorn app.main:app --reload --port 8000
+# Run it from the k3s-mcp folder with:
+#   python -m uvicorn app.main:app --reload --port 8000
 #
 # "app.main:app" means: in the package "app", open the module "main.py",
 # and use the variable named "app" inside it.
@@ -9,14 +9,14 @@
 from fastapi import FastAPI
 
 # This object IS your web application. Every route you add hangs off it.
-app = FastAPI(title="OPNsense MCP")
+app = FastAPI(title="k3s MCP")
 
 
 # A "route": when someone sends GET /  ...run this function.
 # Whatever you return (a dict here) FastAPI turns into JSON automatically.
 @app.get("/")
 def root():
-    return {"service": "opnsense-mcp", "status": "learning"}
+    return {"service": "k3s-mcp", "status": "learning"}
 
 
 # A route can take a "path parameter". The {name} in the URL is passed
