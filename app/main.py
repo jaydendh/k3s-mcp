@@ -9,10 +9,16 @@
 from fastapi import FastAPI
 from mcp.server.mcpserver import MCPServer
 from kubernetes import client, config
+from contextlib import asynccontextmanager
 
 # This object IS your web application. Every route you add hangs off it.
-app = FastAPI(title="k3s MCP")
+@asynccontextmanager
+async def lifespan(app):
+    async with mcp.session_manager.run():
+        yield
+app = FastAPI(title="k3s MCP", lifespan=lifespan)
 mcp = MCPServer("k3s-mcp")
+mcp_app = mcp.streamable_http_app(stateless_http=True)
 # config.load_kube_config()  # Load the kubeconfig file to access the cluster
 
 v1 = client.CoreV1Api()  # Create a Kubernetes API client for core resources
@@ -39,7 +45,7 @@ def healthz():
 @mcp.tool()
 def list_nodes() -> list[dict]:
     """List the nodes in my k3s cluster and whether each one is Ready."""
-    nodes = v1.list_node()  
+   # nodes = v1.list_node()  
     return [
         {"name": "optiplex-1", "status": "Ready"},
         {"name": "optiplex-2", "status": "Ready"},
@@ -47,3 +53,4 @@ def list_nodes() -> list[dict]:
     ]
 
 
+app.mount("/", mcp_app)  # Mount the MCP app at the root path
