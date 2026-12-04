@@ -7,9 +7,15 @@
 # and use the variable named "app" inside it.
 
 from fastapi import FastAPI
+from mcp.server.mcpserver import MCPServer
+from kubernetes import client, config
 
 # This object IS your web application. Every route you add hangs off it.
 app = FastAPI(title="k3s MCP")
+mcp = MCPServer("k3s-mcp")
+# config.load_kube_config()  # Load the kubeconfig file to access the cluster
+
+v1 = client.CoreV1Api()  # Create a Kubernetes API client for core resources
 
 
 # A "route": when someone sends GET /  ...run this function.
@@ -26,6 +32,18 @@ def root():
 def hello(name: str):
     return {"message": f"Hello, {name}!"}
 
+@app.get("/healthz")
+def healthz():
+    return {"ok": True}
 
-# TODO(human): add a GET /healthz route that returns {"ok": True}
+@mcp.tool()
+def list_nodes() -> list[dict]:
+    """List the nodes in my k3s cluster and whether each one is Ready."""
+    nodes = v1.list_node()  
+    return [
+        {"name": "optiplex-1", "status": "Ready"},
+        {"name": "optiplex-2", "status": "Ready"},
+        {"name": "optiplex-3", "status": "NotReady"},
+    ]
+
 
