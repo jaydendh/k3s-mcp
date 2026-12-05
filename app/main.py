@@ -10,6 +10,12 @@ from fastapi import FastAPI
 from mcp.server.mcpserver import MCPServer
 from kubernetes import client, config
 from contextlib import asynccontextmanager
+import os 
+import secrets
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+MCP_TOKEN = os.environ["MCP_TOKEN"]  # Get the MCP token from an environment variable 
 
 # This object IS your web application. Every route you add hangs off it.
 @asynccontextmanager
@@ -23,6 +29,13 @@ mcp_app = mcp.streamable_http_app(stateless_http=True)
 
 v1 = client.CoreV1Api()  # Create a Kubernetes API client for core resources
 
+@app.middleware("http")
+async def require_token(requests: Request, call_next):
+    if requests.url.path.startswith("/mcp"):
+        auth = requests.headers.get("authorization", "")
+        if not secrets.compare_digest(auth, f"Bearer {MCP_TOKEN}"):
+            return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+    return await call_next(requests)  # Call the next middleware or route handler
 
 # A "route": when someone sends GET /  ...run this function.
 # Whatever you return (a dict here) FastAPI turns into JSON automatically.
