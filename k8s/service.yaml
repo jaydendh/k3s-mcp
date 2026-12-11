@@ -1,0 +1,17 @@
+# A stable address for the pod(s): k3s-mcp.k3s-mcp.svc.cluster.local:80,
+# forwarded to container port 8000 ("http") on any pod labelled app=k3s-mcp.
+apiVersion: v1
+kind: Service
+metadata:
+  name: k3s-mcp
+  namespace: k3s-mcp
+  labels:
+    app: k3s-mcp
+spec:
+  type: ClusterIP            # reachable only inside the cluster; the Ingress exposes it
+  selector:
+    app: k3s-mcp
+  ports:
+    - name: http
+      port: 80               # what callers use
+      targetPort: http       # the container's named port (8000)

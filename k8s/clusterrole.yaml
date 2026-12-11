@@ -1,0 +1,24 @@
+# WHAT the MCP server may do: read-only, and only what its tools call.
+# ClusterRole (not Role) because nodes are cluster-scoped and the tools
+# can list pods/events across all namespaces.
+#
+#   tool            API call                                   needs
+#   list_nodes      list_node                                  list nodes
+#   list_pods       list_pod_for_all_namespaces / namespaced   list pods
+#   get_pod_logs    read_namespaced_pod_log                    get pods/log
+#   recent_events   list_event_for_all_namespaces / namespaced list events
+#
+# Deliberately NO secrets, and no create/update/delete on anything.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: k3s-mcp-readonly
+  labels:
+    app: k3s-mcp
+rules:
+  - apiGroups: [""]          # "" = the core API group (nodes, pods, events)
+    resources: ["nodes", "pods", "events"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]  # a subresource: reading logs is separate from reading pods
+    verbs: ["get"]
