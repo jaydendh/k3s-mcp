@@ -1,47 +1,72 @@
-# Lesson 1: the smallest useful FastAPI app.
+# k3s MCP server: lets Claude look at my homelab k3s cluster (read-only).
 #
-# Run it from the k3s-mcp folder with:
-#   python -m uvicorn app.main:app --reload --port 8000
+# Run it from the project folder with:
+#   python -m uvicorn app.main:app --reload --reload-dir app --port 8000 --env-file .env
 #
 # "app.main:app" means: in the package "app", open the module "main.py",
 # and use the variable named "app" inside it.
 
-from fastapi import FastAPI
-from mcp.server.mcpserver import MCPServer
-from kubernetes import client, config
-from contextlib import asynccontextmanager
-import os 
+import os
 import secrets
-from fastapi import Request
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from kubernetes import client, config
+from kubernetes.client.rest import ApiException
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
-MCP_TOKEN = os.environ["MCP_TOKEN"]  # Get the MCP token from an environment variable 
+MCP_TOKEN = os.environ["MCP_TOKEN"]  # Get the MCP token from an environment variable
 
-# This object IS your web application. Every route you add hangs off it.
+# --- Kubernetes connection (runs once, at startup) -------------------------
+# Inside the cluster, a pod uses its ServiceAccount token (in-cluster config).
+# On my PC there is no such token, so fall back to ~/.kube/config.
+try:
+    config.load_incluster_config()
+except config.ConfigException:
+    config.load_kube_config()
+
+v1 = client.CoreV1Api()  # Kubernetes API client for core resources (nodes, pods, events)
+
+API_TIMEOUT = 10        # seconds to wait for the Kubernetes API before giving up
+MAX_LOG_LINES = 100     # never send more than this many log lines to the model
+MAX_ITEMS = 200         # cap on pods/events returned in one call
+
+# Every tool is read-only; this hint tells MCP clients it changes nothing.
+READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
+
+# --- MCP server -------------------------------------------------------------
+mcp = MCPServer("k3s-mcp")
+mcp_app = mcp.streamable_http_app(stateless_http=True)
+
+
 @asynccontextmanager
 async def lifespan(app):
     async with mcp.session_manager.run():
         yield
-app = FastAPI(title="k3s MCP", lifespan=lifespan)
-mcp = MCPServer("k3s-mcp")
-mcp_app = mcp.streamable_http_app(stateless_http=True)
-# config.load_kube_config()  # Load the kubeconfig file to access the cluster
 
-v1 = client.CoreV1Api()  # Create a Kubernetes API client for core resources
+
+# This object IS your web application. Every route you add hangs off it.
+app = FastAPI(title="k3s MCP", lifespan=lifespan)
+
 
 @app.middleware("http")
-async def require_token(requests: Request, call_next):
-    if requests.url.path.startswith("/mcp"):
-        auth = requests.headers.get("authorization", "")
+async def require_token(request: Request, call_next):
+    if request.url.path.startswith("/mcp"):
+        auth = request.headers.get("authorization", "")
         if not secrets.compare_digest(auth, f"Bearer {MCP_TOKEN}"):
             return JSONResponse({"detail": "Unauthorized"}, status_code=401)
-    return await call_next(requests)  # Call the next middleware or route handler
+    return await call_next(request)  # Call the next middleware or route handler
 
+
+# --- Plain web routes ------------------------------------------------------
 # A "route": when someone sends GET /  ...run this function.
 # Whatever you return (a dict here) FastAPI turns into JSON automatically.
 @app.get("/")
 def root():
-    return {"service": "k3s-mcp", "status": "learning"}
+    return {"service": "k3s-mcp", "status": "ok"}
 
 
 # A route can take a "path parameter". The {name} in the URL is passed
@@ -51,19 +76,183 @@ def root():
 def hello(name: str):
     return {"message": f"Hello, {name}!"}
 
+
+# Health check for Kubernetes probes. Deliberately does NOT call the
+# Kubernetes API: if the API is briefly down, this pod should not be killed.
 @app.get("/healthz")
 def healthz():
     return {"ok": True}
 
-@mcp.tool()
+
+# --- Helpers ---------------------------------------------------------------
+def _api_error(e: ApiException, what: str) -> ToolError:
+    """Turn a Kubernetes API error into a short message the model can act on."""
+    if e.status == 404:
+        return ToolError(f"{what} not found.")
+    if e.status == 403:
+        return ToolError(f"Not allowed to read {what} (RBAC: missing get/list permission).")
+    return ToolError(f"Kubernetes API error reading {what}: {e.status} {e.reason}")
+
+
+def _age(ts) -> str | None:
+    """ISO timestamp string, or None if Kubernetes didn't set one."""
+    return ts.isoformat() if ts else None
+
+
+# --- MCP tools (all read-only) ----------------------------------------------
+@mcp.tool(annotations=READ_ONLY)
 def list_nodes() -> list[dict]:
-    """List the nodes in my k3s cluster and whether each one is Ready."""
-   # nodes = v1.list_node()  
+    """List the nodes in my k3s cluster: name, Ready/NotReady, roles, IP and k3s version."""
+    try:
+        nodes = v1.list_node(_request_timeout=API_TIMEOUT).items
+    except ApiException as e:
+        raise _api_error(e, "nodes")
+
+    result = []
+    for node in nodes:
+        # "Ready" is one entry in the node's list of conditions, not a field.
+        # Its status is the TEXT "True", "False" or "Unknown". Only "True" is healthy.
+        status = "NotReady"
+        reason = None
+        for condition in node.status.conditions or []:
+            if condition.type == "Ready":
+                status = "Ready" if condition.status == "True" else "NotReady"
+                reason = None if condition.status == "True" else condition.message
+        labels = node.metadata.labels or {}
+        roles = [k.split("/", 1)[1] for k in labels if k.startswith("node-role.kubernetes.io/")]
+        internal_ip = next(
+            (a.address for a in node.status.addresses or [] if a.type == "InternalIP"), None
+        )
+        result.append(
+            {
+                "name": node.metadata.name,
+                "status": status,
+                "reason": reason,
+                "roles": roles or ["worker"],
+                "internal_ip": internal_ip,
+                "kubelet_version": node.status.node_info.kubelet_version,
+                "schedulable": not node.spec.unschedulable,
+            }
+        )
+    return result
+
+
+@mcp.tool(annotations=READ_ONLY)
+def list_pods(namespace: str = "", only_problems: bool = False) -> list[dict]:
+    """List pods with their phase, readiness, restart count and node.
+
+    namespace: a namespace name, or leave empty for all namespaces.
+    only_problems: if true, only return pods that are not Running/Succeeded,
+    are not fully ready, or have restarted.
+    """
+    try:
+        if namespace:
+            pods = v1.list_namespaced_pod(namespace, _request_timeout=API_TIMEOUT).items
+        else:
+            pods = v1.list_pod_for_all_namespaces(_request_timeout=API_TIMEOUT).items
+    except ApiException as e:
+        raise _api_error(e, f"pods in namespace '{namespace}'" if namespace else "pods")
+
+    result = []
+    for pod in pods:
+        statuses = pod.status.container_statuses or []
+        ready = sum(1 for c in statuses if c.ready)
+        restarts = sum(c.restart_count for c in statuses)
+        # Why a container is unhappy, e.g. CrashLoopBackOff or ImagePullBackOff.
+        waiting = [
+            c.state.waiting.reason
+            for c in statuses
+            if c.state and c.state.waiting and c.state.waiting.reason
+        ]
+        phase = pod.status.phase
+        healthy = phase in ("Running", "Succeeded") and (ready == len(statuses) or phase == "Succeeded")
+        if only_problems and healthy and restarts == 0:
+            continue
+        result.append(
+            {
+                "namespace": pod.metadata.namespace,
+                "name": pod.metadata.name,
+                "phase": phase,
+                "ready": f"{ready}/{len(statuses)}",
+                "restarts": restarts,
+                "waiting_reason": waiting[0] if waiting else None,
+                "node": pod.spec.node_name,
+                "started": _age(pod.status.start_time),
+            }
+        )
+    return result[:MAX_ITEMS]
+
+
+@mcp.tool(annotations=READ_ONLY)
+def get_pod_logs(
+    namespace: str,
+    pod: str,
+    container: str = "",
+    lines: int = 50,
+    previous: bool = False,
+) -> str:
+    """Get the last lines of a pod's logs (at most 100).
+
+    container: needed only if the pod has more than one container.
+    previous: true = logs from the last crashed run (useful for CrashLoopBackOff).
+    """
+    lines = max(1, min(lines, MAX_LOG_LINES))
+    try:
+        logs = v1.read_namespaced_pod_log(
+            name=pod,
+            namespace=namespace,
+            container=container or None,
+            tail_lines=lines,
+            previous=previous,
+            _request_timeout=API_TIMEOUT,
+        )
+    except ApiException as e:
+        if e.status == 400:
+            # Usually: multiple containers and none chosen, or no previous run.
+            raise ToolError(f"Could not read logs: {e.body}")
+        raise _api_error(e, f"pod '{namespace}/{pod}'")
+    return logs or "(no log output)"
+
+
+@mcp.tool(annotations=READ_ONLY)
+def recent_events(namespace: str = "", warnings_only: bool = True, limit: int = 30) -> list[dict]:
+    """Recent cluster events, newest first. The first place to look when something breaks.
+
+    namespace: a namespace name, or leave empty for all namespaces.
+    warnings_only: true = only Warning events (default), false = include Normal events.
+    """
+    limit = max(1, min(limit, MAX_ITEMS))
+    selector = "type=Warning" if warnings_only else None
+    try:
+        if namespace:
+            events = v1.list_namespaced_event(
+                namespace, field_selector=selector, _request_timeout=API_TIMEOUT
+            ).items
+        else:
+            events = v1.list_event_for_all_namespaces(
+                field_selector=selector, _request_timeout=API_TIMEOUT
+            ).items
+    except ApiException as e:
+        raise _api_error(e, "events")
+
+    def when(ev):
+        # Events carry their time in different fields depending on who created them.
+        return ev.last_timestamp or ev.event_time or ev.metadata.creation_timestamp
+
+    events = [e for e in events if when(e)]
+    events.sort(key=when, reverse=True)
     return [
-        {"name": "optiplex-1", "status": "Ready"},
-        {"name": "optiplex-2", "status": "Ready"},
-        {"name": "optiplex-3", "status": "NotReady"},
+        {
+            "time": _age(when(ev)),
+            "type": ev.type,
+            "reason": ev.reason,
+            "object": f"{ev.involved_object.kind}/{ev.involved_object.name}",
+            "namespace": ev.metadata.namespace,
+            "message": (ev.message or "")[:300],
+            "count": ev.count,
+        }
+        for ev in events[:limit]
     ]
 
 
-app.mount("/", mcp_app)  # Mount the MCP app at the root path
+app.mount("/", mcp_app)  # Mount the MCP app at the root path (MCP endpoint: /mcp)

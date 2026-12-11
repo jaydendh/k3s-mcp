@@ -2,7 +2,7 @@
 
 An **MCP server for my homelab Kubernetes (k3s) cluster**. It lets an AI assistant like Claude look at the cluster and answer questions such as "is anything wrong with my cluster?" or "why does this pod keep restarting?" by calling real, read-only tools against the Kubernetes API.
 
-> 🚧 **Work in progress, and a learning project.** I'm building it step by step to learn Python, FastAPI, MCP and the Kubernetes API. Right now the server runs locally and its first tool returns sample data; the real cluster connection comes next.
+> 🚧 **Work in progress, and a learning project.** I'm building it step by step to learn Python, FastAPI, MCP and the Kubernetes API. Right now the server runs locally (or in Docker) against my real cluster; deploying it into the cluster comes next.
 
 ## What is MCP?
 The [Model Context Protocol](https://modelcontextprotocol.io) is an open standard that lets AI assistants use external tools. An MCP server describes the tools it offers (name, description, inputs); the AI decides when to call them and gets structured results back.
@@ -12,10 +12,10 @@ The AI connects to this server over HTTP and can call tools like:
 
 | Tool | What it answers | Status |
 |------|-----------------|--------|
-| `list_nodes` | Which nodes are in the cluster, and is each one Ready? | 🟡 Built with sample data; real data next |
-| `list_pods` | What's running in a namespace, its phase, restarts and node | 🔲 Planned |
-| `get_pod_logs` | The last ~100 lines of a pod's logs | 🔲 Planned |
-| `recent_events` | Recent warnings and events in a namespace (the first place to look when something breaks) | 🔲 Planned |
+| `list_nodes` | Which nodes are in the cluster: Ready/NotReady (with the reason), roles, IP, k3s version | ✅ Real data |
+| `list_pods` | What's running (one namespace or all): phase, ready count, restarts, waiting reason (e.g. `CrashLoopBackOff`), node. `only_problems=true` filters to unhealthy pods | ✅ Real data |
+| `get_pod_logs` | The last lines of a pod's logs (max 100), optionally from the previous crashed run | ✅ Real data |
+| `recent_events` | Recent events, newest first, warnings only by default (the first place to look when something breaks) | ✅ Real data |
 | Argo CD sync status, Prometheus queries | Is GitOps in sync? What do the metrics say? | 🔲 Later |
 
 ## What it's for
@@ -35,7 +35,7 @@ Claude ──HTTP──► Traefik Ingress (k3s) ──► Service ──► Fas
 ## Security
 - **Read-only first.** Any tool that changes the cluster comes later, one at a time, with a confirm step.
 - **Least privilege:** the in-cluster ServiceAccount only gets `get` / `list` / `watch` on nodes, pods, pod logs and events. **No access to Secrets.**
-- **Bearer-token auth** on the MCP endpoint (planned), and it's reachable on my LAN only, never the internet.
+- **Bearer-token auth** on the MCP endpoint, and it's reachable on my LAN only, never the internet.
 - No kubeconfigs or tokens in this repo.
 
 ## Run it locally
@@ -52,10 +52,10 @@ Then open `http://127.0.0.1:8000/healthz` (should return `{"ok": true}`) or `htt
 
 ## Roadmap
 1. ✅ FastAPI app with `/healthz`
-2. 🟡 MCP server mounted in FastAPI, first tool (`list_nodes`) with sample data, tested in MCP Inspector
-3. 🔲 Real data from the Kubernetes API, then more read-only tools
-4. 🔲 Bearer-token auth
-5. 🔲 Dockerfile + image on GHCR
+2. ✅ MCP server mounted in FastAPI, first tool (`list_nodes`), tested with an MCP client
+3. ✅ Real data from the Kubernetes API, plus `list_pods`, `get_pod_logs`, `recent_events`
+4. ✅ Bearer-token auth
+5. 🟡 Dockerfile done and tested locally; image on GHCR next
 6. 🔲 Kubernetes manifests (ServiceAccount, RBAC, Deployment, Service, Ingress), deployed by Argo CD
 7. 🔲 Argo CD + Prometheus tools; careful write actions later
 
