@@ -29,7 +29,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: k3s-mcp
-          image: ghcr.io/jaydendh/k3s-mcp:0.1.0
+          image: ghcr.io/jaydendh/k3s-mcp:0.1.1
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
