@@ -1,0 +1,15 @@
+# WHO gets the ClusterRole: the k3s-mcp ServiceAccount, and nobody else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: k3s-mcp-readonly
+  labels:
+    app: k3s-mcp
+roleRef:                     # the permissions (cannot be changed after creation)
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k3s-mcp-readonly
+subjects:                    # who receives them
+  - kind: ServiceAccount
+    name: k3s-mcp
+    namespace: k3s-mcp

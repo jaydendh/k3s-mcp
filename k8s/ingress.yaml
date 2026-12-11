@@ -1,0 +1,24 @@
+# Exposes the MCP server on the LAN through Traefik (the default IngressClass),
+# following the *.home.lan naming used by uptime-kuma.
+# Needs a DNS entry for mcp.home.lan pointing at a node IP
+# (192.168.10.245 / .81 / .132), e.g. an Unbound host override on OPNsense.
+# LAN only: the bearer token protects /mcp, but never port-forward this.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: k3s-mcp
+  namespace: k3s-mcp
+  labels:
+    app: k3s-mcp
+spec:
+  rules:
+    - host: mcp.home.lan
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: k3s-mcp
+                port:
+                  name: http

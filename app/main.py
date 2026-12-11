@@ -16,6 +16,7 @@ from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
 MCP_TOKEN = os.environ["MCP_TOKEN"]  # Get the MCP token from an environment variable
@@ -39,7 +40,23 @@ READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_wo
 
 # --- MCP server -------------------------------------------------------------
 mcp = MCPServer("k3s-mcp")
-mcp_app = mcp.streamable_http_app(stateless_http=True)
+
+# DNS-rebinding protection: only answer requests whose Host header is a name
+# this server is really reached by. Without this, the SDK allows only localhost,
+# and requests through Traefik (Host: mcp.home.lan) get 421 Misdirected Request.
+SECURITY = TransportSecuritySettings(
+    enable_dns_rebinding_protection=True,
+    allowed_hosts=[
+        "mcp.home.lan",    # through the Traefik Ingress (port 80, so no ":port")
+        "127.0.0.1:*",     # my PC and kubectl port-forward
+        "localhost:*",
+        "[::1]:*",
+    ],
+    # allowed_origins stays empty: Claude sends no Origin header (that check
+    # passes), while a browser page on another site is refused.
+)
+
+mcp_app = mcp.streamable_http_app(stateless_http=True, transport_security=SECURITY)
 
 
 @asynccontextmanager

@@ -38,8 +38,10 @@ Order changed 2026-12-03: lesson 3 comes before lesson 2, because the homelab wa
    - ✅ More tools: `list_pods`, `get_pod_logs` (max 100 lines), `recent_events` (2026-12-10, **written by Claude at my request**: read through it)
 4. ✅ **Bearer token auth middleware**
 5. ✅ **Dockerfile + image on GHCR**: runs as non-root `appuser` (UID 1000); pushed as **`ghcr.io/jaydendh/k3s-mcp:0.1.0`** (amd64, digest `sha256:1986ff8a…`), package **public** (2026-12-10)
-6. **I write** the k3s manifests (ServiceAccount + ClusterRole + binding, Deployment, Service, Ingress); Claude reviews. Deployed through Argo CD.
-7. Later: Argo CD sync status and Prometheus queries; write actions one at a time, each with a confirm step
+6. ✅ **k3s manifests** in `k8s/` (2026-12-10, **written by Claude at my request**: read through them). Applied with `kubectl apply -k k8s/`, not yet by Argo CD.
+7. Maybe later: hand `k8s/` to Argo CD; more read-only tools (Services, Ingresses, Argo CD sync status, Prometheus); write actions one at a time, each with a confirm step
+
+**🎉 PROJECT DONE (2026-12-10).** The k3s MCP server runs in the cluster and Claude Code connects to it. Next big thing: the OPNsense MCP, in its own repo.
 
 ## Where I'm at
 _Updated 2026-12-10_
@@ -53,7 +55,9 @@ _Updated 2026-12-10_
 
 - **Lesson 5 done:** `RUN useradd --create-home --uid 1000 appuser` + `USER appuser` before `EXPOSE`/`CMD` (`docker run --rm k3s-mcp:dev id` → `uid=1000(appuser)`). Pushed to GHCR. Gotchas: the `gh auth token` (`gho_` OAuth token) uploaded layers but got **403 on the manifest**; a **classic PAT** with `write:packages` worked (stored by `docker login`, never in the repo). Checked the image: only `requirements.txt` + `app/`, no `.env`. Package made **public**, so k3s needs no `imagePullSecret`. Not yet linked to the repo.
 
-**Next: lesson 6 (I write the manifests, Claude reviews).** Image: `ghcr.io/jaydendh/k3s-mcp:0.1.0`. ClusterRole needs only: `list` on `nodes`, `pods`, `events`; `get` on `pods/log`. Nothing else, no `secrets`. Deployment: `securityContext.runAsNonRoot: true`, probes on `/healthz` port 8000, `MCP_TOKEN` from a Secret. Service `port` → `targetPort: 8000`. Then connect Claude with `claude mcp add --transport http ...`.
+- **Lesson 6 done:** running in namespace `k3s-mcp` as image **`0.1.1`**, reachable at `http://mcp.home.lan/mcp` (DNS host override on OPNsense → 192.168.10.245, Traefik Ingress). RBAC checked with `kubectl auth can-i --as=system:serviceaccount:k3s-mcp:k3s-mcp`. The `k3s-mcp-token` Secret was created with kubectl and is **not in Git**. Claude connected with `claude mcp add --scope user --transport http k3s http://mcp.home.lan/mcp --header "Authorization: Bearer ..."` (user scope, so the token lives in `~/.claude.json`, never in the repo).
+- **Gotcha:** through the Ingress, the MCP SDK returned **421 Misdirected Request** (`Invalid Host header: mcp.home.lan`). Its DNS-rebinding protection only allows localhost by default. Fixed with `TransportSecuritySettings(allowed_hosts=[...])` in `main.py` (0.1.1).
+- **To change the server:** edit, build and push a **new tag**, bump `image:` in `k8s/deployment.yaml`, `kubectl apply -k k8s/`. Re-using a tag doesn't roll out.
 
 ---
 _Older notes (2026-12-03):_

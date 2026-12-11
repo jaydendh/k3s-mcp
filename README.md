@@ -30,11 +30,12 @@ Claude ──HTTP──► Traefik Ingress (k3s) ──► Service ──► Fas
 - **Python + FastAPI** web app, with the official **MCP Python SDK** mounted at `/mcp` (Streamable HTTP)
 - The official **`kubernetes` Python client** talks to the cluster: a kubeconfig while developing, a read-only ServiceAccount when running in the cluster
 - `/healthz` endpoint for Kubernetes health checks
-- Planned deployment: container image on GHCR, deployed to the same k3s cluster by **Argo CD**
+- Deployed as a container image from GHCR to the same k3s cluster, with the manifests in [`k8s/`](k8s/)
 
 ## Security
 - **Read-only first.** Any tool that changes the cluster comes later, one at a time, with a confirm step.
-- **Least privilege:** the in-cluster ServiceAccount only gets `get` / `list` / `watch` on nodes, pods, pod logs and events. **No access to Secrets.**
+- **Least privilege:** the in-cluster ServiceAccount only gets `list` on nodes, pods and events, and `get` on pod logs. **No access to Secrets.**
+- **Locked-down pod:** non-root, read-only root filesystem, all Linux capabilities dropped.
 - **Bearer-token auth** on the MCP endpoint, and it's reachable on my LAN only, never the internet.
 - No kubeconfigs or tokens in this repo.
 
@@ -55,8 +56,13 @@ Then open `http://127.0.0.1:8000/healthz` (should return `{"ok": true}`) or `htt
 2. ✅ MCP server mounted in FastAPI, first tool (`list_nodes`), tested with an MCP client
 3. ✅ Real data from the Kubernetes API, plus `list_pods`, `get_pod_logs`, `recent_events`
 4. ✅ Bearer-token auth
-5. 🟡 Dockerfile done and tested locally; image on GHCR next
-6. 🔲 Kubernetes manifests (ServiceAccount, RBAC, Deployment, Service, Ingress), deployed by Argo CD
-7. 🔲 Argo CD + Prometheus tools; careful write actions later
+5. ✅ Non-root container image on GHCR: `ghcr.io/jaydendh/k3s-mcp`
+6. ✅ Kubernetes manifests in [`k8s/`](k8s/) (ServiceAccount, read-only ClusterRole, Deployment, Service, Ingress), running in the cluster at `mcp.home.lan` and connected to Claude Code
+
+**✅ Done (2026-12-10):** the k3s MCP server works end to end.
+
+Maybe later:
+- Hand the `k8s/` folder to Argo CD (it was applied by hand with `kubectl apply -k k8s/`)
+- More read-only tools: Services, Ingresses, Argo CD sync status, Prometheus queries
 
 Part of my homelab: [jaydendh/Homelab](https://github.com/jaydendh/Homelab).
