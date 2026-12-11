@@ -1,0 +1,13 @@
+# Keeps at least one MCP pod running during planned disruptions
+# (kubectl drain, node upgrades). It does NOT help when a node crashes:
+# the second replica and the topology spread in deployment.yaml cover that.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: k3s-mcp
+  namespace: k3s-mcp
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: k3s-mcp           # same label as the Deployment's pods

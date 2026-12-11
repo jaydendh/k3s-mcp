@@ -10,5 +10,6 @@ resources:
   - clusterrole.yaml
   - clusterrolebinding.yaml
   - deployment.yaml
+  - pdb.yaml
   - service.yaml
   - ingress.yaml
