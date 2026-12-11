@@ -37,7 +37,7 @@ Order changed 2026-12-03: lesson 3 comes before lesson 2, because the homelab wa
    - ✅ Part 2: mounted at `/mcp` (lifespan + `streamable_http_app`), tested with an MCP client
    - ✅ More tools: `list_pods`, `get_pod_logs` (max 100 lines), `recent_events` (2026-12-10, **written by Claude at my request**: read through it)
 4. ✅ **Bearer token auth middleware**
-5. 🟡 **Dockerfile + image on GHCR**: Dockerfile + `.dockerignore` done and tested on Windows (`e9ffc4f`). **Left:** non-root user, push to GHCR (amd64)
+5. ✅ **Dockerfile + image on GHCR**: runs as non-root `appuser` (UID 1000); pushed as **`ghcr.io/jaydendh/k3s-mcp:0.1.0`** (amd64, digest `sha256:1986ff8a…`), package **public** (2026-12-10)
 6. **I write** the k3s manifests (ServiceAccount + ClusterRole + binding, Deployment, Service, Ingress); Claude reviews. Deployed through Argo CD.
 7. Later: Argo CD sync status and Prometheus queries; write actions one at a time, each with a confirm step
 
@@ -51,7 +51,9 @@ _Updated 2026-12-10_
 - `main.py` loads `load_incluster_config()` first and falls back to `load_kube_config()`, so the same code works on my PC and in a pod.
 - **Not committed yet** as of this update: the new `main.py`.
 
-**Next:** read through the new tools in `main.py`, commit, then connect Claude to the local server (`claude mcp add --transport http ...`). Then finish lesson 5 (non-root user + push to GHCR, built as `linux/amd64`), then lesson 6 (I write the manifests). The ClusterRole needs `get`/`list` on `nodes`, `pods`, `pods/log`, `events`, and nothing else.
+- **Lesson 5 done:** `RUN useradd --create-home --uid 1000 appuser` + `USER appuser` before `EXPOSE`/`CMD` (`docker run --rm k3s-mcp:dev id` → `uid=1000(appuser)`). Pushed to GHCR. Gotchas: the `gh auth token` (`gho_` OAuth token) uploaded layers but got **403 on the manifest**; a **classic PAT** with `write:packages` worked (stored by `docker login`, never in the repo). Checked the image: only `requirements.txt` + `app/`, no `.env`. Package made **public**, so k3s needs no `imagePullSecret`. Not yet linked to the repo.
+
+**Next: lesson 6 (I write the manifests, Claude reviews).** Image: `ghcr.io/jaydendh/k3s-mcp:0.1.0`. ClusterRole needs only: `list` on `nodes`, `pods`, `events`; `get` on `pods/log`. Nothing else, no `secrets`. Deployment: `securityContext.runAsNonRoot: true`, probes on `/healthz` port 8000, `MCP_TOKEN` from a Secret. Service `port` → `targetPort: 8000`. Then connect Claude with `claude mcp add --transport http ...`.
 
 ---
 _Older notes (2026-12-03):_
