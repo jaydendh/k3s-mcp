@@ -31,18 +31,30 @@ Claude ──HTTP──► Traefik Ingress (k3s) ──► Service ──► Fas
 Order changed 2026-12-03: lesson 3 comes before lesson 2, because the homelab was off. MCP plumbing first with fake data, real cluster data after.
 
 1. ✅ **Minimal FastAPI app** — `app`, routes, uvicorn, request/response, `/healthz`
-2. ⏸️ Kubernetes API with the `kubernetes` client: kubeconfig, `list_nodes()` returning my three real nodes. **Waiting on the homelab being turned on.**
+2. ✅ **Kubernetes API with the `kubernetes` client**: kubeconfig, `list_nodes()` returns my three real nodes (2026-12-10)
 3. ✅ **Mount the MCP server in FastAPI and write read-only tools**
    - ✅ Part 1: `MCPServer` created, `list_nodes()` tool returning fake data
    - ✅ Part 2: mounted at `/mcp` (lifespan + `streamable_http_app`), tested with an MCP client
-   - 🔲 Later: more tools: pods, pod logs (short tail, ~100 lines), recent events
+   - ✅ More tools: `list_pods`, `get_pod_logs` (max 100 lines), `recent_events` (2026-12-10, **written by Claude at my request**: read through it)
 4. ✅ **Bearer token auth middleware**
-5. 🔲 **Dockerfile + image on GHCR** ← **next** (needs Docker on the Mac: OrbStack or Docker Desktop)
+5. 🟡 **Dockerfile + image on GHCR**: Dockerfile + `.dockerignore` done and tested on Windows (`e9ffc4f`). **Left:** non-root user, push to GHCR (amd64)
 6. **I write** the k3s manifests (ServiceAccount + ClusterRole + binding, Deployment, Service, Ingress); Claude reviews. Deployed through Argo CD.
 7. Later: Argo CD sync status and Prometheus queries; write actions one at a time, each with a confirm step
 
 ## Where I'm at
-_Updated 2026-12-03_
+_Updated 2026-12-10_
+
+**Latest (2026-12-10, on the Windows PC):**
+- **Lesson 5:** `Dockerfile` (`python:3.12-slim`, requirements before code for layer caching, `COPY app ./app`, `EXPOSE 8000`, exec-form `CMD` with `--host 0.0.0.0`) and `.dockerignore` (`.env`, `.git`, `.venv`, `__pycache__/`, `*.pyc`). Built `k3s-mcp:dev` (39s first build, then 1s cached), ran it with `-p 8000:8000 -e MCP_TOKEN=...`, `/healthz` 200, `/mcp` 401 without a token. Committed `e9ffc4f`.
+- **Lesson 2 done:** cluster reachable again (see `HOMELAB-TROUBLESHOOTING.md`, local only). Real nodes: `jayden1` (control-plane, 192.168.10.245), `jayden2` (.81), `jayden3` (.132), k3s v1.36.2, **amd64**.
+- **MCP tools now** (all read-only, `read_only_hint=True`): `list_nodes`, `list_pods(namespace, only_problems)`, `get_pod_logs(namespace, pod, container, lines≤100, previous)`, `recent_events(namespace, warnings_only, limit)`. Kubernetes errors become short `ToolError` messages (404/403). API calls time out after 10s.
+- `main.py` loads `load_incluster_config()` first and falls back to `load_kube_config()`, so the same code works on my PC and in a pod.
+- **Not committed yet** as of this update: the new `main.py`.
+
+**Next:** read through the new tools in `main.py`, commit, then connect Claude to the local server (`claude mcp add --transport http ...`). Then finish lesson 5 (non-root user + push to GHCR, built as `linux/amd64`), then lesson 6 (I write the manifests). The ClusterRole needs `get`/`list` on `nodes`, `pods`, `pods/log`, `events`, and nothing else.
+
+---
+_Older notes (2026-12-03):_
 
 **Done:**
 - Lesson 1: FastAPI app runs locally with `/`, `/hello/{name}` and `/healthz`; all return 200. Committed.
@@ -75,6 +87,12 @@ _Updated 2026-12-03_
 - `kubectl` installed (Homebrew). No `~/.kube/config` yet.
 - `gh` CLI installed and logged in. Node.js not installed yet (needed for MCP Inspector).
 - Editor: VS Code, interpreter set to `.venv`.
+
+**Windows PC (second machine)**, project at `C:\Users\imkyo\OneDrive\Documents\opnsense-mcp` (remote already set to `k3s-mcp`):
+- Use **PowerShell** for Python work: `.venv\Scripts\python.exe -m uvicorn app.main:app --reload --reload-dir app --port 8000 --env-file .env` (venv activation is blocked by the execution policy, so call the venv's `python.exe` directly).
+- Its own `.env` (create with `Out-File -Encoding ascii`; PowerShell 5.1 `>` writes UTF-16).
+- `kubectl` comes from Docker Desktop; kubeconfig at `%USERPROFILE%\.kube\config` → `https://192.168.10.245:6443`. Reaches the homelab through **Tailscale** (OPNsense subnet router).
+- WSL + Docker Desktop 4.39 hang sometimes: `wsl --shutdown --force`, then restart Docker Desktop. Docker Desktop update still pending.
 
 ## Rules for this repo
 - **Public repo: never commit secrets.** No kubeconfig, no tokens in the repo. Locally: kubeconfig in `~/.kube/config`, the MCP token in `.env` (gitignored). In the cluster: a Kubernetes Secret.
