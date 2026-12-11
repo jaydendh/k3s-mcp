@@ -1,0 +1,8 @@
+# A namespace groups everything that belongs to k3s-mcp, so it can be
+# listed, secured or deleted as one unit.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: k3s-mcp
+  labels:
+    app: k3s-mcp

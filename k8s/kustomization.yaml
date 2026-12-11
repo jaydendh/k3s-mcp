@@ -1,0 +1,14 @@
+# Lists the files that make up the app, so the whole folder can be applied
+# with `kubectl apply -k k8s/` (and later synced by Argo CD).
+# Kustomize applies them in a safe order: Namespace and RBAC before the Deployment.
+# The Secret is intentionally not listed: it never goes in Git.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - clusterrole.yaml
+  - clusterrolebinding.yaml
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml
