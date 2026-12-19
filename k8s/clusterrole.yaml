@@ -11,6 +11,8 @@
 #                                                              list deployments, statefulsets, daemonsets
 #   list_volumes    list_persistent_volume / list_persistent_volume_claim_for_all_namespaces
 #                                                              list persistentvolumes, persistentvolumeclaims
+#   list_exposed    list_ingress_for_all_namespaces / list_service_for_all_namespaces
+#                                                              list ingresses, services
 #
 # Deliberately NO secrets, and no create/update/delete on anything.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -20,12 +22,15 @@ metadata:
   labels:
     app: k3s-mcp
 rules:
-  - apiGroups: [""]          # "" = the core API group (nodes, pods, events, volumes)
-    resources: ["nodes", "pods", "events", "persistentvolumes", "persistentvolumeclaims"]
+  - apiGroups: [""]          # "" = the core API group (nodes, pods, events, volumes, services)
+    resources: ["nodes", "pods", "events", "persistentvolumes", "persistentvolumeclaims", "services"]
     verbs: ["list"]
   - apiGroups: [""]
     resources: ["pods/log"]  # a subresource: reading logs is separate from reading pods
     verbs: ["get"]
   - apiGroups: ["apps"]      # Deployments, StatefulSets, DaemonSets (for list_workloads)
     resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["list"]
+  - apiGroups: ["networking.k8s.io"]  # Ingresses (for list_exposed)
+    resources: ["ingresses"]
     verbs: ["list"]
