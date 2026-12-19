@@ -31,6 +31,7 @@ except config.ConfigException:
 
 v1 = client.CoreV1Api()  # Kubernetes API client for core resources (nodes, pods, events)
 apps = client.AppsV1Api()  # ...and for Deployments, StatefulSets and DaemonSets
+networking = client.NetworkingV1Api()  # ...and for Ingresses
 
 API_TIMEOUT = 10        # seconds to wait for the Kubernetes API before giving up
 MAX_LOG_LINES = 100     # never send more than this many log lines to the model
@@ -438,6 +439,91 @@ def list_volumes(namespace: str = "") -> list[dict]:
     # Volumes by claim name; volumes that were never claimed go last.
     bound.sort(key=lambda v: (v["claim"] is None, v["claim"] or "", v["volume"]))
     return (waiting + bound)[:MAX_ITEMS]
+
+
+@mcp.tool(annotations=READ_ONLY)
+def list_exposed(namespace: str = "") -> list[dict]:
+    """How is each app reached from outside the cluster? Lists Ingresses, NodePort and LoadBalancer Services.
+
+    via: Ingress, LoadBalancer or NodePort.
+    addresses: for an Ingress, the URLs (https only where the Ingress has TLS for that host).
+    "http://*/" means any hostname. For a LoadBalancer, "ip:port" or "hostname:port" (an empty list means no
+    address was given yet). "any-node:<port>" means the port is open on every node's IP.
+    service, port: where the traffic goes. service is null if an Ingress path points at
+    something other than a Service. port is a number, or a name.
+    Services that are reachable only inside the cluster (ClusterIP) are not listed.
+    This reads Ingress objects only, not Traefik's own IngressRoute objects.
+    Apps exposed only through Traefik's own IngressRoute objects are not listed here.
+    namespace: a namespace name, or leave empty for all namespaces.
+    """
+    in_ns = f" in namespace '{namespace}'" if namespace else ""
+    selector = f"metadata.namespace={namespace}" if namespace else None
+
+    # Name the resource that was denied, so the missing permission is clear.
+    try:
+        ingresses = networking.list_ingress_for_all_namespaces(
+            field_selector=selector, _request_timeout=API_TIMEOUT
+        ).items
+    except ApiException as e:
+        raise _api_error(e, f"ingresses{in_ns}")
+    try:
+        services = v1.list_service_for_all_namespaces(
+            field_selector=selector, _request_timeout=API_TIMEOUT
+        ).items
+    except ApiException as e:
+        raise _api_error(e, f"services{in_ns}")
+
+    result = []
+    for ingress in ingresses:
+        tls = ingress.spec.tls or []
+
+        def scheme(host):
+            # A tls entry with no hosts list covers every host of the Ingress.
+            secure = any(not t.hosts or host in t.hosts for t in tls)
+            return "https" if secure else "http"
+
+        def entry(path_host, path, backend):
+            service = backend.service if backend else None
+            port = service.port if service else None
+            return {
+                "namespace": ingress.metadata.namespace,
+                "via": "Ingress",
+                "addresses": [f"{scheme(path_host)}://{path_host or '*'}{path or '/'}"],
+                "service": service.name if service else None,
+                # A port has either a number or a name.
+                "port": (port.number or port.name) if port else None,
+            }
+
+        # Traffic that matches no rule goes to the default backend, if there is one.
+        if ingress.spec.default_backend:
+            result.append(entry(None, "/", ingress.spec.default_backend))
+        for rule in ingress.spec.rules or []:
+            if not rule.http:  # a rule with no paths has nothing to show
+                continue
+            for p in rule.http.paths or []:
+                result.append(entry(rule.host, p.path, p.backend))
+
+    for svc in services:
+        if svc.spec.type not in ("NodePort", "LoadBalancer"):
+            continue  # ClusterIP is only reachable inside the cluster
+        for port in svc.spec.ports or []:
+            if svc.spec.type == "NodePort":
+                addresses = [f"any-node:{port.node_port}"]
+            else:
+                # The address is an IP, or a hostname when there is no IP.
+                lb = svc.status.load_balancer.ingress if svc.status and svc.status.load_balancer else None
+                addresses = [f"{a.ip or a.hostname}:{port.port}" for a in lb or [] if a.ip or a.hostname]
+            result.append(
+                {
+                    "namespace": svc.metadata.namespace,
+                    "via": svc.spec.type,
+                    "addresses": addresses,
+                    "service": svc.metadata.name,
+                    "port": port.port,
+                }
+            )
+    result.sort(key=lambda e: (e["namespace"], e["via"], e["service"] or ""))
+    return result[:MAX_ITEMS]
 
 
 app.mount("/", mcp_app)  # Mount the MCP app at the root path (MCP endpoint: /mcp)
