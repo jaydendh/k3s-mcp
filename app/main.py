@@ -33,7 +33,7 @@ v1 = client.CoreV1Api()  # Kubernetes API client for core resources (nodes, pods
 
 API_TIMEOUT = 10        # seconds to wait for the Kubernetes API before giving up
 MAX_LOG_LINES = 100     # never send more than this many log lines to the model
-MAX_ITEMS = 200         # cap on pods/events returned in one call
+MAX_ITEMS = 200         # cap on items (nodes, pods, events...) returned in one call
 
 # Every tool is read-only; this hint tells MCP clients it changes nothing.
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
@@ -119,7 +119,14 @@ def _age(ts) -> str | None:
 # --- MCP tools (all read-only) ----------------------------------------------
 @mcp.tool(annotations=READ_ONLY)
 def list_nodes() -> list[dict]:
-    """List the nodes in my k3s cluster: name, Ready/NotReady, roles, IP and k3s version."""
+    """List the nodes in my k3s cluster: name, Ready/NotReady, roles, IP and k3s version.
+
+    schedulable: only means "not cordoned". A node can be schedulable and still
+    refuse pods because of a taint, so check taints too.
+    pressure: the resource problems the node reports right now, e.g. ["DiskPressure"].
+    Empty means none (or the node stopped reporting).
+    taints: what keeps pods away, as "key=value:effect" (or "key:effect" with no value).
+    """
     try:
         nodes = v1.list_node(_request_timeout=API_TIMEOUT).items
     except ApiException as e:
@@ -135,6 +142,17 @@ def list_nodes() -> list[dict]:
             if condition.type == "Ready":
                 status = "Ready" if condition.status == "True" else "NotReady"
                 reason = None if condition.status == "True" else condition.message
+        # Pressure conditions are only a problem when their status is the TEXT "True".
+        # "Unknown" (a node that stopped reporting) is not listed: it shows as NotReady.
+        pressure = [
+            c.type
+            for c in node.status.conditions or []
+            if c.type in ("DiskPressure", "MemoryPressure", "PIDPressure") and c.status == "True"
+        ]
+        taints = [
+            f"{t.key}={t.value}:{t.effect}" if t.value else f"{t.key}:{t.effect}"
+            for t in node.spec.taints or []
+        ]
         labels = node.metadata.labels or {}
         roles = [k.split("/", 1)[1] for k in labels if k.startswith("node-role.kubernetes.io/")]
         internal_ip = next(
@@ -149,9 +167,11 @@ def list_nodes() -> list[dict]:
                 "internal_ip": internal_ip,
                 "kubelet_version": node.status.node_info.kubelet_version,
                 "schedulable": not node.spec.unschedulable,
+                "pressure": pressure,
+                "taints": taints,
             }
         )
-    return result
+    return result[:MAX_ITEMS]
 
 
 @mcp.tool(annotations=READ_ONLY)
