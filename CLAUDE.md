@@ -38,15 +38,21 @@ Order changed 2026-12-03: lesson 3 comes before lesson 2, because the homelab wa
    - ✅ More tools: `list_pods`, `get_pod_logs` (max 100 lines), `recent_events` (2026-12-10, **written by Claude at my request**: read through it)
 4. ✅ **Bearer token auth middleware**
 5. ✅ **Dockerfile + image on GHCR**: runs as non-root `appuser` (UID 1000); pushed as **`ghcr.io/jaydendh/k3s-mcp:0.1.0`** (amd64, digest `sha256:1986ff8a…`), package **public** (2026-12-10)
-6. ✅ **k3s manifests** in `k8s/` (2026-12-10, **written by Claude at my request**: read through them). Applied with `kubectl apply -k k8s/`, not yet by Argo CD.
-7. Maybe later: hand `k8s/` to Argo CD; more read-only tools (Services, Ingresses, Argo CD sync status, Prometheus); write actions one at a time, each with a confirm step
+6. ✅ **k3s manifests** in `k8s/` (2026-12-10, **written by Claude at my request**: read through them). First applied by hand with `kubectl apply -k k8s/`; since 2026-12-19 Argo CD deploys it.
+7. ✅ **Argo CD + more read-only tools** (2026-12-19, **written by Claude at my request**: read through them): Argo CD deploys `k8s/`; new tools `list_workloads`, `list_volumes`, `list_exposed`, `argocd_apps`, and more in `list_nodes`. Maybe later: Prometheus; write actions one at a time, each with a confirm step
 
 **🎉 PROJECT DONE (2026-12-10).** The k3s MCP server runs in the cluster and Claude Code connects to it. Next big thing: the OPNsense MCP, in its own repo.
 
 ## Where I'm at
-_Updated 2026-12-10_
+_Updated 2026-12-19_
 
-**Latest (2026-12-10, on the Windows PC):**
+**Latest (2026-12-19):**
+- New tools (all read-only): `list_workloads` (Deployments, StatefulSets, DaemonSets: ready/updated counts), `list_volumes` (volumes and their claims), `list_exposed` (Ingresses, NodePort and LoadBalancer Services), `argocd_apps` (sync and health of Argo CD apps). `list_nodes` now shows pressure and taints. `argocd_apps` hides logins in URLs and Helm commands in error messages.
+- The repo now has tests (`tests/`) and pinned versions in `requirements.txt`. Run the tests on the Windows PC: `.venv\Scripts\python.exe -m pip install -r requirements-dev.txt` once, then `.venv\Scripts\python.exe -m pytest -q`.
+- **Not live yet** as of this update: the cluster still runs `0.1.1`. Next: build and push `0.2.0`, then update the commit ID in the Homelab repo.
+- **To change the server:** edit and run the tests; build and push a **new tag**; bump `image:` in `k8s/deployment.yaml`; merge here; then put the new commit's **full 40-character ID** (a short one fails) in `kubernetes/apps/k3s-mcp/kustomization.yaml` in the Homelab repo and merge that. Argo CD does the rest. Re-using a tag doesn't roll out.
+
+**Earlier (2026-12-10, on the Windows PC):**
 - **Lesson 5:** `Dockerfile` (`python:3.12-slim`, requirements before code for layer caching, `COPY app ./app`, `EXPOSE 8000`, exec-form `CMD` with `--host 0.0.0.0`) and `.dockerignore` (`.env`, `.git`, `.venv`, `__pycache__/`, `*.pyc`). Built `k3s-mcp:dev` (39s first build, then 1s cached), ran it with `-p 8000:8000 -e MCP_TOKEN=...`, `/healthz` 200, `/mcp` 401 without a token. Committed `e9ffc4f`.
 - **Lesson 2 done:** cluster reachable again (see `HOMELAB-TROUBLESHOOTING.md`, local only). Real nodes: `jayden1` (control-plane, 192.168.10.245), `jayden2` (.81), `jayden3` (.132), k3s v1.36.2, **amd64**.
 - **MCP tools now** (all read-only, `read_only_hint=True`): `list_nodes`, `list_pods(namespace, only_problems)`, `get_pod_logs(namespace, pod, container, lines≤100, previous)`, `recent_events(namespace, warnings_only, limit)`. Kubernetes errors become short `ToolError` messages (404/403). API calls time out after 10s.
@@ -57,7 +63,6 @@ _Updated 2026-12-10_
 
 - **Lesson 6 done:** running in namespace `k3s-mcp` as image **`0.1.1`**, reachable at `http://mcp.home.lan/mcp` (DNS host override on OPNsense → 192.168.10.245, Traefik Ingress). RBAC checked with `kubectl auth can-i --as=system:serviceaccount:k3s-mcp:k3s-mcp`. The `k3s-mcp-token` Secret was created with kubectl and is **not in Git**. Claude connected with `claude mcp add --scope user --transport http k3s http://mcp.home.lan/mcp --header "Authorization: Bearer ..."` (user scope, so the token lives in `~/.claude.json`, never in the repo).
 - **Gotcha:** through the Ingress, the MCP SDK returned **421 Misdirected Request** (`Invalid Host header: mcp.home.lan`). Its DNS-rebinding protection only allows localhost by default. Fixed with `TransportSecuritySettings(allowed_hosts=[...])` in `main.py` (0.1.1).
-- **To change the server:** edit, build and push a **new tag**, bump `image:` in `k8s/deployment.yaml`, `kubectl apply -k k8s/`. Re-using a tag doesn't roll out.
 
 ---
 _Older notes (2026-12-03):_

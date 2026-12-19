@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 from kubernetes import client
 from kubernetes.client.rest import ApiException
@@ -941,3 +943,22 @@ def test_argocd_apps_explains_a_missing_permission(fake_custom):
     fake_custom(ApiException(status=403))
     with pytest.raises(ToolError, match=r"Not allowed to read applications\.argoproj\.io"):
         main.argocd_apps()
+
+
+def test_every_tool_is_registered_read_only():
+    # list_tools() returns a plain list of tools. A tool that loses annotations=READ_ONLY
+    # (or a forgotten new tool) must fail here, not be noticed in the cluster.
+    tools = asyncio.run(main.mcp.list_tools())
+    assert {t.name for t in tools} == {
+        "list_nodes",
+        "list_pods",
+        "get_pod_logs",
+        "recent_events",
+        "list_workloads",
+        "list_volumes",
+        "list_exposed",
+        "argocd_apps",
+    }
+    for tool in tools:
+        assert tool.annotations is not None, tool.name
+        assert tool.annotations.read_only_hint is True, tool.name
