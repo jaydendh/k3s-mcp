@@ -39,15 +39,15 @@ Two new fields. Existing fields keep their names and meaning. No new permissions
 
 ### `list_workloads(namespace="", only_problems=False)`
 
-Every Deployment, StatefulSet and DaemonSet: `namespace`, `kind`, `name`, `ready` (`"1/2"`), `updated` (`"1/2"`, pods on the newest version), `images`.
+Every Deployment, StatefulSet and DaemonSet: `namespace`, `kind`, `name`, `ready` (`"1/2"`), `updated` (`"1/2"`, pods on the newest version), `old_pods` (how many pods still run the previous version), `images`.
 
-A workload is a problem when `ready` or `updated` is below the wanted number. Scaled to zero is `"0/0"` and healthy. Problems are listed first, so the 200-item cap can't hide one.
+A workload is a problem when `ready` or `updated` is below the wanted number, or when `old_pods` isn't 0. The last rule matters for apps with one copy: Kubernetes keeps the old pod until the new one works, so a broken new version still shows `1/1` ready and `1/1` updated. Scaled to zero is `"0/0"` and healthy. Problems are listed first, so the 200-item cap can't hide one.
 
 ### `list_volumes(namespace="")`
 
 `claim` (`"namespace/name"`), `status`, `size`, `node`, `reclaim_policy`, `storage_class`, `volume`.
 
-- `node` is the node the data is tied to, or `null` when any node can use it.
+- `node` is the node the data is tied to, or `null` when the volume doesn't name one (some volume types work from any node).
 - Claims still waiting for a volume are included with `volume: null`. Volumes without a claim have `claim: null`.
 - The description says that `Delete` erases the data when the claim is deleted, and that `size` is what was requested, not a limit or the space in use.
 
