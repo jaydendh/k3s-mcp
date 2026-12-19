@@ -31,4 +31,5 @@ def test_clusterrole_grants_exactly_what_the_tools_use():
         ("", "persistentvolumeclaims", "list"),
         ("", "services", "list"),
         ("networking.k8s.io", "ingresses", "list"),
+        ("argoproj.io", "applications", "list"),
     }

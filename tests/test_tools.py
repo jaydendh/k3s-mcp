@@ -585,3 +585,359 @@ def test_list_exposed_explains_a_missing_permission(fake, denied, resource):
     fake("v1", list_service_for_all_namespaces=service_response)
     with pytest.raises(ToolError, match=f"Not allowed to read {resource}"):
         main.list_exposed()
+
+
+# --- argocd_apps ------------------------------------------------------------
+FULL_ID = "7f5fbefa1b2c3d4e5f60718293a4b5c6d7e8f901"  # a 40-character commit ID
+OTHER_ID = "0a1b2c3d4e5f60718293a4b5c6d7e8f9012a3b4c"
+
+
+def make_app(
+    name="headlamp",
+    sync="Synced",
+    health="Healthy",
+    revision=FULL_ID,
+    sources=None,
+    deploy_ns="headlamp",
+    **status_extra,
+):
+    """A fake Argo CD Application, as the plain dict the API returns.
+
+    sources is a list of source dicts; the default is one source with a path.
+    status_extra goes straight into status (conditions, operationState, ...).
+    """
+    if sources is None:
+        sources = [{"repoURL": "https://github.com/example/Homelab.git", "path": "apps/headlamp"}]
+    return {
+        "metadata": {"name": name, "namespace": "argocd"},
+        "spec": {"sources": sources, "destination": {"namespace": deploy_ns}},
+        "status": {
+            "sync": {"status": sync, "revision": revision},
+            "health": {"status": health},
+            "operationState": {"phase": "Succeeded", "finishedAt": "2026-12-01T10:00:00Z"},
+            **status_extra,
+        },
+    }
+
+
+class FakeCustom:
+    """Stands in for main.custom. Records each call and returns {"items": [...]}."""
+
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    def list_namespaced_custom_object(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        if isinstance(self.response, Exception):
+            raise self.response
+        return {"items": self.response}
+
+
+@pytest.fixture
+def fake_custom(monkeypatch):
+    def install(response):
+        custom = FakeCustom(response)
+        monkeypatch.setattr(main, "custom", custom, raising=False)
+        return custom
+
+    return install
+
+
+def test_argocd_apps_healthy(fake_custom):
+    fake_custom([make_app()])
+    [app] = main.argocd_apps()
+    assert app == {
+        "name": "headlamp",
+        "namespace": "headlamp",
+        "sync": "Synced",
+        "health": "Healthy",
+        "revision": "7f5fbef",
+        "sources": ["https://github.com/example/Homelab.git apps/headlamp"],
+        "last_sync": "2026-12-01T10:00:00Z",
+        "message": None,
+    }
+
+
+def test_argocd_apps_reads_the_exact_call(fake_custom):
+    custom = fake_custom([])
+    main.argocd_apps()
+    assert custom.calls == [
+        (("argoproj.io", "v1alpha1", "argocd", "applications"), {"_request_timeout": main.API_TIMEOUT})
+    ]
+
+
+def test_argocd_apps_only_problems(fake_custom):
+    fake_custom(
+        [
+            make_app("ok"),
+            make_app("drifted", sync="OutOfSync"),
+            make_app("broken", health="Degraded"),
+        ]
+    )
+    assert [a["name"] for a in main.argocd_apps(only_problems=True)] == ["broken", "drifted"]
+
+
+def test_argocd_apps_puts_problems_first_then_sorts_by_name(fake_custom):
+    fake_custom([make_app("b-ok"), make_app("z-bad", sync="OutOfSync"), make_app("a-ok"), make_app("m-bad", health="Missing")])
+    assert [a["name"] for a in main.argocd_apps()] == ["m-bad", "z-bad", "a-ok", "b-ok"]
+
+
+def test_argocd_apps_message_prefers_conditions(fake_custom):
+    app = make_app(
+        conditions=[{"type": "ComparisonError", "message": "first problem"}, {"type": "X", "message": "second problem"}],
+        operationState={"phase": "Failed", "message": "sync failed"},
+    )
+    fake_custom([app])
+    assert main.argocd_apps()[0]["message"] == "first problem; second problem"
+
+
+def test_argocd_apps_message_falls_back_to_a_failed_operation(fake_custom):
+    fake_custom([make_app(operationState={"phase": "Failed", "message": "sync failed"})])
+    assert main.argocd_apps()[0]["message"] == "sync failed"
+
+
+def test_argocd_apps_message_ignores_a_succeeded_operation(fake_custom):
+    fake_custom([make_app(operationState={"phase": "Succeeded", "message": "successfully synced"})])
+    assert main.argocd_apps()[0]["message"] is None
+
+
+def test_argocd_apps_cuts_a_long_message_to_300(fake_custom):
+    fake_custom([make_app(conditions=[{"message": "x" * 500}])])
+    assert main.argocd_apps()[0]["message"] == "x" * 300
+
+
+def test_argocd_apps_without_status(fake_custom):
+    fake_custom([{"metadata": {"name": "new"}, "spec": {}}])
+    [app] = main.argocd_apps()
+    assert (app["sync"], app["health"]) == ("Unknown", "Unknown")
+    assert (app["revision"], app["last_sync"], app["message"]) == (None, None, None)
+    assert (app["namespace"], app["sources"]) == (None, [])
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        None,
+        {},
+        {"sync": None, "health": None, "operationState": None, "conditions": None},
+        {"sync": {}, "health": {}, "operationState": {}, "conditions": []},
+    ],
+)
+def test_argocd_apps_survives_missing_or_none_status_parts(fake_custom, status):
+    fake_custom([{"metadata": {"name": "new"}, "spec": {"destination": None, "sources": None}, "status": status}])
+    app = main.argocd_apps()[0]
+    assert (app["sync"], app["health"], app["revision"], app["last_sync"]) == ("Unknown", "Unknown", None, None)
+    assert app["message"] is None
+
+
+def test_argocd_apps_treats_an_app_without_status_as_a_problem(fake_custom):
+    fake_custom([{"metadata": {"name": "new"}, "spec": {}}, make_app("ok")])
+    assert [a["name"] for a in main.argocd_apps(only_problems=True)] == ["new"]
+
+
+def test_argocd_apps_hides_logins(fake_custom):
+    url = "https://bob:s3cret@example.com/r.git"
+    fake_custom(
+        [
+            make_app(
+                sources=[{"repoURL": url, "path": "p"}],
+                conditions=[{"message": f"failed to fetch {url}: denied"}],
+            )
+        ]
+    )
+    result = main.argocd_apps()
+    assert "s3cret" not in str(result)
+    assert "bob" not in str(result)
+    assert result[0]["sources"][0] == "https://example.com/r.git p"
+    assert result[0]["message"] == "failed to fetch https://example.com/r.git: denied"
+
+
+def test_argocd_apps_hides_a_login_that_crosses_the_300_mark(fake_custom):
+    # Hiding comes first. Cutting first would leave "https://bob:s3" in the result.
+    message = "x" * 290 + " https://bob:s3cret@example.com/r.git"
+    fake_custom([make_app(conditions=[{"message": message}])])
+    result = main.argocd_apps()[0]["message"]
+    assert "bob" not in result and "s3" not in result
+    assert result == ("x" * 290 + " https://example.com/r.git")[:300]
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("https://bob:p@ss@example.com/r.git", "https://example.com/r.git"),
+        ("https://ghp_madeuptoken@example.com/r.git", "https://example.com/r.git"),
+        (
+            "tried https://amy:one@a.example/x.git then https://cat:two@b.example/y.git",
+            "tried https://a.example/x.git then https://b.example/y.git",
+        ),
+        ("git@github.com:a/b", "git@github.com:a/b"),
+        ("https://example.com/r.git", "https://example.com/r.git"),
+        ("see https://example.com/a@b and mail me@example.com", "see https://example.com/a@b and mail me@example.com"),
+        ("ssh://git@example.com/r.git", "ssh://example.com/r.git"),
+        ("", ""),
+    ],
+)
+def test_hide_logins(text, expected):
+    assert main._hide_logins(text) == expected
+
+
+def test_hide_logins_leaves_nothing_of_a_password_with_an_at_sign():
+    out = main._hide_logins("https://bob:p@ss@example.com/r.git")
+    assert "bob" not in out and "ss@" not in out and "p@" not in out
+
+
+HELM_ERROR = (
+    "`helm template . --name-template x --set adminPassword=madeup-pw1 --set-string db=madeup-pw2` "
+    "failed exit status 1: Error: chart not found"
+)
+
+
+@pytest.mark.parametrize(
+    "text, gone",
+    [
+        ("https://bob:pw/with/slash@example.com/r.git", ["bob", "pw", "slash"]),
+        ("https://bob:pw/s@sh@example.com/r.git", ["bob", "pw", "sh@"]),
+        ("https:/bob:madeuppw@example.com/r.git", ["bob", "madeuppw"]),
+        ("https://example.com/r.git?private_token=madeup1", ["madeup1"]),
+        ("https://example.com/r?a=b&token=madeup2", ["madeup2"]),
+        ("https://example.com/r?a=b&sig=madeup3&c=d", ["madeup3"]),
+        ("`helm template . --set a=madeup4` failed", ["madeup4"]),
+        ("`helm template . --set-string a=madeup5` failed", ["madeup5"]),
+        ("`helm template . --set a=two words `and` madeup6` failed exit", ["madeup6", "words"]),
+        ("`helm t --set a=madeup7` failed; `helm u --set b=madeup8` failed", ["madeup7", "madeup8"]),
+        ("`helm template . --set a=madeup9 and no end", ["madeup9"]),
+    ],
+)
+def test_hide_logins_removes_every_form(text, gone):
+    out = main._hide_logins(text)
+    for secret in gone:
+        assert secret not in out
+
+
+def test_hide_logins_keeps_the_useful_part_of_a_helm_error():
+    assert main._hide_logins(HELM_ERROR) == "`helm ...` failed exit status 1: Error: chart not found"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://example.com:8443/org/img@sha256:abc",
+        "https://example.com/a@b",
+        "git@github.com:a/b",
+        "http://[::1]:8080/a@b",
+        "https://h.com/r?ref=main&timeout=90s",
+        "Error: pass --set only once, see the docs",
+    ],
+)
+def test_hide_logins_leaves_other_text_alone(text):
+    assert main._hide_logins(text) == text
+
+
+def test_hide_logins_cut_at_the_limit_leaves_nothing_of_a_login():
+    text = "x" * (main.MAX_TEXT - 12) + " https://bob:madeuppw@example.com/r.git"
+    out = main._hide_logins(text)
+    assert len(out) <= main.MAX_TEXT
+    assert "bob" not in out and "madeup" not in out and "https:" not in out
+
+
+def test_hide_logins_is_fast_on_long_text():
+    import time
+
+    start = time.monotonic()
+    for piece in ("://a:", "`helm ", "?token"):
+        main._hide_logins(piece * 20000)  # 100,000+ characters each
+    assert time.monotonic() - start < 2
+
+
+def test_argocd_apps_hides_helm_parameters_in_a_message(fake_custom):
+    fake_custom([make_app(conditions=[{"message": HELM_ERROR}])])
+    result = main.argocd_apps()
+    assert "madeup" not in str(result)
+    assert result[0]["message"].startswith("`helm ...` failed exit status 1")
+
+
+def test_argocd_apps_multiple_sources(fake_custom):
+    fake_custom(
+        [
+            make_app(
+                sources=[
+                    {"repoURL": "https://example.com/app.git", "path": "deploy"},
+                    {"repoURL": "https://charts.example.com", "chart": "grafana"},
+                    {"repoURL": "https://example.com/values.git"},
+                ],
+                revision=None,
+            )
+        ]
+    )
+    assert main.argocd_apps()[0]["sources"] == [
+        "https://example.com/app.git deploy",
+        "https://charts.example.com grafana",
+        "https://example.com/values.git",
+    ]
+
+
+def test_argocd_apps_a_path_wins_over_a_chart(fake_custom):
+    fake_custom([make_app(sources=[{"repoURL": "https://example.com/r.git", "path": "p", "chart": "c"}])])
+    assert main.argocd_apps()[0]["sources"] == ["https://example.com/r.git p"]
+
+
+def test_argocd_apps_reads_a_single_source_field(fake_custom):
+    app = make_app()
+    del app["spec"]["sources"]
+    app["spec"]["source"] = {"repoURL": "https://example.com/one.git", "path": "only"}
+    fake_custom([app])
+    assert main.argocd_apps()[0]["sources"] == ["https://example.com/one.git only"]
+
+
+def test_argocd_apps_never_returns_helm_parameters_or_values(fake_custom):
+    source = {
+        "repoURL": "https://example.com/r.git",
+        "path": "p",
+        "helm": {
+            "parameters": [{"name": "db.password", "value": "madeup-hunter2"}],
+            "values": "token: madeup-tok3n",
+        },
+    }
+    fake_custom([make_app(sources=[source])])
+    result = main.argocd_apps()
+    assert "madeup" not in str(result)
+    assert "hunter2" not in str(result)
+
+
+def test_argocd_apps_shortens_only_a_full_commit_id(fake_custom):
+    fake_custom([make_app("git", revision=FULL_ID), make_app("chart", revision="45.10.12"), make_app("branch", revision="main")])
+    revisions = {a["name"]: a["revision"] for a in main.argocd_apps()}
+    assert revisions == {"git": "7f5fbef", "chart": "45.10.12", "branch": "main"}
+
+
+def test_argocd_apps_joins_the_revisions_of_several_sources(fake_custom):
+    app = make_app(revision="ignored-single")
+    app["status"]["sync"]["revisions"] = [OTHER_ID, "45.10.12"]
+    fake_custom([app])
+    assert main.argocd_apps()[0]["revision"] == "0a1b2c3, 45.10.12"
+
+
+def test_argocd_apps_namespace_is_where_the_app_is_deployed(fake_custom):
+    fake_custom([make_app(deploy_ns="somewhere-else")])
+    assert main.argocd_apps()[0]["namespace"] == "somewhere-else"
+
+
+def test_argocd_apps_last_sync_is_the_finish_time(fake_custom):
+    app = make_app(operationState={"phase": "Succeeded", "startedAt": "2026-12-01T09:59:00Z", "finishedAt": "2026-12-02T11:30:00Z"})
+    fake_custom([app])
+    assert main.argocd_apps()[0]["last_sync"] == "2026-12-02T11:30:00Z"
+
+
+def test_argocd_apps_caps_the_result(fake_custom):
+    # The problem is last in the input and last by name: cutting before sorting would lose it.
+    fake_custom([make_app(f"app{i:03}") for i in range(250)] + [make_app("zzz-broken", health="Degraded")])
+    result = main.argocd_apps()
+    assert len(result) == 200
+    assert result[0]["name"] == "zzz-broken"
+
+
+def test_argocd_apps_explains_a_missing_permission(fake_custom):
+    fake_custom(ApiException(status=403))
+    with pytest.raises(ToolError, match=r"Not allowed to read applications\.argoproj\.io"):
+        main.argocd_apps()

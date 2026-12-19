@@ -13,6 +13,8 @@
 #                                                              list persistentvolumes, persistentvolumeclaims
 #   list_exposed    list_ingress_for_all_namespaces / list_service_for_all_namespaces
 #                                                              list ingresses, services
+#   argocd_apps     list_namespaced_custom_object (applications.argoproj.io, in "argocd")
+#                                                              list applications (argoproj.io)
 #
 # Deliberately NO secrets, and no create/update/delete on anything.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -33,4 +35,7 @@ rules:
     verbs: ["list"]
   - apiGroups: ["networking.k8s.io"]  # Ingresses (for list_exposed)
     resources: ["ingresses"]
+    verbs: ["list"]
+  - apiGroups: ["argoproj.io"]  # Argo CD Applications (for argocd_apps)
+    resources: ["applications"]
     verbs: ["list"]
