@@ -27,4 +27,6 @@ def test_clusterrole_grants_exactly_what_the_tools_use():
         ("apps", "deployments", "list"),
         ("apps", "statefulsets", "list"),
         ("apps", "daemonsets", "list"),
+        ("", "persistentvolumes", "list"),
+        ("", "persistentvolumeclaims", "list"),
     }

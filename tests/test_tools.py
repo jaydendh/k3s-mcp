@@ -191,3 +191,171 @@ def test_list_workloads_explains_a_missing_permission(fake, denied, resource):
     fake("apps", **responses)
     with pytest.raises(ToolError, match=f"Not allowed to read {resource}"):
         main.list_workloads()
+
+
+# --- list_volumes -----------------------------------------------------------
+def make_volume(name, claim=None, size="2Gi", node=None, reclaim="Delete", storage_class="local-path", phase="Bound"):
+    """A fake PersistentVolume. claim is "namespace/name" or None; node is a hostname, a list of hostnames, or None."""
+    claim_ref = None
+    if claim:
+        namespace, claim_name = claim.split("/")
+        claim_ref = client.V1ObjectReference(namespace=namespace, name=claim_name)
+    affinity = None
+    nodes = [node] if isinstance(node, str) else node
+    if nodes:
+        term = client.V1NodeSelectorTerm(
+            match_expressions=[
+                client.V1NodeSelectorRequirement(key="kubernetes.io/hostname", operator="In", values=nodes)
+            ]
+        )
+        affinity = client.V1VolumeNodeAffinity(required=client.V1NodeSelector(node_selector_terms=[term]))
+    return client.V1PersistentVolume(
+        metadata=client.V1ObjectMeta(name=name),
+        spec=client.V1PersistentVolumeSpec(
+            capacity={"storage": size},
+            claim_ref=claim_ref,
+            node_affinity=affinity,
+            persistent_volume_reclaim_policy=reclaim,
+            storage_class_name=storage_class,
+        ),
+        status=client.V1PersistentVolumeStatus(phase=phase),
+    )
+
+
+def make_claim(name, namespace="default", phase="Pending", size="1Gi", storage_class="local-path", volume=None):
+    """A fake PersistentVolumeClaim. Pass size=None to leave out the resource requests."""
+    requests = {"storage": size} if size else None
+    return client.V1PersistentVolumeClaim(
+        metadata=client.V1ObjectMeta(name=name, namespace=namespace),
+        spec=client.V1PersistentVolumeClaimSpec(
+            resources=client.V1VolumeResourceRequirements(requests=requests),
+            storage_class_name=storage_class,
+            volume_name=volume,
+        ),
+        status=client.V1PersistentVolumeClaimStatus(phase=phase),
+    )
+
+
+def fake_storage(fake, volumes=(), claims=()):
+    """fake() replaces the whole v1 object, so both list calls go in together."""
+    return fake(
+        "v1",
+        list_persistent_volume=list(volumes),
+        list_persistent_volume_claim_for_all_namespaces=list(claims),
+    )
+
+
+def test_list_volumes_shows_owner_node_and_reclaim_policy(fake):
+    fake_storage(fake, [make_volume("pvc-1", "uptime-kuma/uptime-kuma", node="jayden2")])
+    assert main.list_volumes() == [
+        {
+            "claim": "uptime-kuma/uptime-kuma",
+            "status": "Bound",
+            "size": "2Gi",
+            "node": "jayden2",
+            "reclaim_policy": "Delete",
+            "storage_class": "local-path",
+            "volume": "pvc-1",
+        }
+    ]
+
+
+def test_list_volumes_includes_a_waiting_claim(fake):
+    fake_storage(
+        fake,
+        [make_volume("pvc-1", "a/data", node="jayden2")],
+        [make_claim("waiting", "b", "Pending", size="5Gi")],
+    )
+    result = main.list_volumes()
+    assert result[0]["claim"] == "b/waiting"
+    assert result[0]["volume"] is None
+    assert result[0]["status"] == "Pending"
+    assert (result[0]["size"], result[0]["storage_class"]) == ("5Gi", "local-path")
+    assert (result[0]["node"], result[0]["reclaim_policy"]) == (None, None)
+    assert result[1]["volume"] == "pvc-1"
+
+
+def test_list_volumes_lists_a_bound_claim_once(fake):
+    fake_storage(
+        fake,
+        [make_volume("pvc-1", "a/data")],
+        [make_claim("data", "a", "Bound", volume="pvc-1")],
+    )
+    assert len(main.list_volumes()) == 1
+
+
+def test_list_volumes_handles_no_claim_and_no_node(fake):
+    volume = make_volume("pvc-1", storage_class=None, phase="Available")
+    fake_storage(fake, [volume])
+    entry = main.list_volumes()[0]
+    assert entry["claim"] is None
+    assert entry["node"] is None
+    assert entry["storage_class"] is None
+    assert entry["status"] == "Available"
+
+
+def test_list_volumes_handles_a_claim_without_requests(fake):
+    fake_storage(fake, [], [make_claim("odd", size=None)])
+    entry = main.list_volumes()[0]
+    assert (entry["claim"], entry["size"]) == ("default/odd", None)
+
+
+def test_list_volumes_orders_waiting_claims_then_claims_then_unclaimed(fake):
+    fake_storage(
+        fake,
+        [make_volume("free"), make_volume("pvc-b", "a/b"), make_volume("pvc-a", "a/a")],
+        [make_claim("w")],
+    )
+    assert [v["claim"] for v in main.list_volumes()] == ["default/w", "a/a", "a/b", None]
+
+
+def test_list_volumes_caps_the_result(fake):
+    fake_storage(fake, [make_volume(f"pv-{i}", f"a/c{i:03}") for i in range(250)], [make_claim("w")])
+    result = main.list_volumes()
+    assert len(result) == 200
+    assert result[0]["claim"] == "default/w"
+
+
+def test_list_volumes_filters_by_namespace(fake):
+    calls = fake_storage(
+        fake,
+        [make_volume("pvc-a", "a/data"), make_volume("pvc-b", "b/data"), make_volume("free")],
+        [make_claim("wait-a", "a"), make_claim("wait-b", "b")],
+    )
+    result = main.list_volumes(namespace="a")
+    assert sorted(v["claim"] for v in result) == ["a/data", "a/wait-a"]
+    # Only the claims call can be narrowed by the server; volumes are filtered in Python.
+    assert any(c.get("field_selector") == "metadata.namespace=a" for c in calls)
+
+
+@pytest.mark.parametrize(
+    "denied, resource",
+    [
+        ("list_persistent_volume", "persistentvolumes"),
+        ("list_persistent_volume_claim_for_all_namespaces", "persistentvolumeclaims"),
+    ],
+)
+def test_list_volumes_explains_a_missing_permission(fake, denied, resource):
+    responses = {"list_persistent_volume": [], "list_persistent_volume_claim_for_all_namespaces": []}
+    responses[denied] = ApiException(status=403)
+    fake("v1", **responses)
+    with pytest.raises(ToolError, match=f"Not allowed to read {resource}"):
+        main.list_volumes()
+
+
+def test_list_volumes_includes_a_lost_claim(fake):
+    fake_storage(fake, [], [make_claim("gone", phase="Lost", volume="pvc-9")])
+    result = main.list_volumes()
+    assert len(result) == 1
+    assert (result[0]["status"], result[0]["volume"]) == ("Lost", None)
+
+
+def test_list_volumes_shows_the_old_claim_of_a_released_volume(fake):
+    fake_storage(fake, [make_volume("pvc-1", "a/old", reclaim="Retain", phase="Released")])
+    entry = main.list_volumes()[0]
+    assert (entry["claim"], entry["status"], entry["reclaim_policy"]) == ("a/old", "Released", "Retain")
+
+
+def test_list_volumes_joins_several_nodes(fake):
+    fake_storage(fake, [make_volume("pvc-1", "a/data", node=["jayden1", "jayden2"])])
+    assert main.list_volumes()[0]["node"] == "jayden1, jayden2"
