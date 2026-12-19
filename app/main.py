@@ -30,6 +30,7 @@ except config.ConfigException:
     config.load_kube_config()
 
 v1 = client.CoreV1Api()  # Kubernetes API client for core resources (nodes, pods, events)
+apps = client.AppsV1Api()  # ...and for Deployments, StatefulSets and DaemonSets
 
 API_TIMEOUT = 10        # seconds to wait for the Kubernetes API before giving up
 MAX_LOG_LINES = 100     # never send more than this many log lines to the model
@@ -290,6 +291,69 @@ def recent_events(namespace: str = "", warnings_only: bool = True, limit: int = 
         }
         for ev in events[:limit]
     ]
+
+
+@mcp.tool(annotations=READ_ONLY)
+def list_workloads(namespace: str = "", only_problems: bool = False) -> list[dict]:
+    """Which apps are running as wanted? Lists Deployments, StatefulSets and DaemonSets.
+
+    ready: "1/2" = 1 pod is ready out of the 2 wanted.
+    updated: "1/2" = 1 pod runs the newest version out of the 2 wanted. Lower than
+    wanted during a rollout, or when a rollout is stuck.
+    A workload is a problem when ready or updated is below the wanted number.
+    Scaled to zero is "0/0" and healthy. Problems are listed first.
+    namespace: a namespace name, or leave empty for all namespaces.
+    only_problems: if true, leave out the healthy workloads.
+    """
+    # Narrow to one namespace with a field selector on the all-namespaces call.
+    selector = f"metadata.namespace={namespace}" if namespace else None
+    in_ns = f" in namespace '{namespace}'" if namespace else ""
+
+    result = []
+    for kind, resource, list_all in (
+        ("Deployment", "deployments", apps.list_deployment_for_all_namespaces),
+        ("StatefulSet", "statefulsets", apps.list_stateful_set_for_all_namespaces),
+        ("DaemonSet", "daemonsets", apps.list_daemon_set_for_all_namespaces),
+    ):
+        try:
+            items = list_all(field_selector=selector, _request_timeout=API_TIMEOUT).items
+        except ApiException as e:
+            # Name the resource that was denied, so the missing permission is clear.
+            raise _api_error(e, f"{resource}{in_ns}")
+        for item in items:
+            status = item.status
+            # A DaemonSet wants one pod per matching node, so its counts have other names.
+            # Kubernetes leaves a count out (None) when it is zero, so "or 0".
+            if kind == "DaemonSet":
+                wanted = status.desired_number_scheduled or 0
+                ready = status.number_ready or 0
+                updated = status.updated_number_scheduled or 0
+            else:
+                # spec.replicas defaults to 1 when it isn't set.
+                wanted = 1 if item.spec.replicas is None else item.spec.replicas
+                ready = status.ready_replicas or 0
+                updated = status.updated_replicas or 0
+            problem = ready < wanted or updated < wanted
+            if only_problems and not problem:
+                continue
+            # Image names only: never the env values or arguments of the container.
+            images = [c.image for c in item.spec.template.spec.containers or []]
+            result.append(
+                {
+                    "namespace": item.metadata.namespace,
+                    "kind": kind,
+                    "name": item.metadata.name,
+                    "ready": f"{ready}/{wanted}",
+                    "updated": f"{updated}/{wanted}",
+                    "images": images,
+                    "_problem": problem,
+                }
+            )
+    # Problems first, so the cap below can never hide one.
+    result.sort(key=lambda w: (not w["_problem"], w["namespace"], w["kind"], w["name"]))
+    for w in result:
+        del w["_problem"]
+    return result[:MAX_ITEMS]
 
 
 app.mount("/", mcp_app)  # Mount the MCP app at the root path (MCP endpoint: /mcp)

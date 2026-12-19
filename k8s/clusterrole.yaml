@@ -7,6 +7,8 @@
 #   list_pods       list_pod_for_all_namespaces / namespaced   list pods
 #   get_pod_logs    read_namespaced_pod_log                    get pods/log
 #   recent_events   list_event_for_all_namespaces / namespaced list events
+#   list_workloads  list_{deployment,stateful_set,daemon_set}_for_all_namespaces
+#                                                              list deployments, statefulsets, daemonsets
 #
 # Deliberately NO secrets, and no create/update/delete on anything.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -22,3 +24,6 @@ rules:
   - apiGroups: [""]
     resources: ["pods/log"]  # a subresource: reading logs is separate from reading pods
     verbs: ["get"]
+  - apiGroups: ["apps"]      # Deployments, StatefulSets, DaemonSets (for list_workloads)
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["list"]

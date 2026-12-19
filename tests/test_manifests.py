@@ -24,4 +24,7 @@ def test_clusterrole_grants_exactly_what_the_tools_use():
         ("", "pods", "list"),
         ("", "events", "list"),
         ("", "pods/log", "get"),
+        ("apps", "deployments", "list"),
+        ("apps", "statefulsets", "list"),
+        ("apps", "daemonsets", "list"),
     }
