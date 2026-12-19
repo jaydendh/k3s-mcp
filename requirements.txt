@@ -1,4 +1,4 @@
-fastapi
-uvicorn[standard]
-mcp
-kubernetes
+fastapi==0.167.0
+uvicorn[standard]==0.56.0
+mcp==2.3.0
+kubernetes==37.0.3
