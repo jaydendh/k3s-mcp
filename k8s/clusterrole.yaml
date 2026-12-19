@@ -7,6 +7,14 @@
 #   list_pods       list_pod_for_all_namespaces / namespaced   list pods
 #   get_pod_logs    read_namespaced_pod_log                    get pods/log
 #   recent_events   list_event_for_all_namespaces / namespaced list events
+#   list_workloads  list_{deployment,stateful_set,daemon_set}_for_all_namespaces
+#                                                              list deployments, statefulsets, daemonsets
+#   list_volumes    list_persistent_volume / list_persistent_volume_claim_for_all_namespaces
+#                                                              list persistentvolumes, persistentvolumeclaims
+#   list_exposed    list_ingress_for_all_namespaces / list_service_for_all_namespaces
+#                                                              list ingresses, services
+#   argocd_apps     list_namespaced_custom_object (applications.argoproj.io, in "argocd")
+#                                                              list applications (argoproj.io)
 #
 # Deliberately NO secrets, and no create/update/delete on anything.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -16,9 +24,18 @@ metadata:
   labels:
     app: k3s-mcp
 rules:
-  - apiGroups: [""]          # "" = the core API group (nodes, pods, events)
-    resources: ["nodes", "pods", "events"]
+  - apiGroups: [""]          # "" = the core API group (nodes, pods, events, volumes, services)
+    resources: ["nodes", "pods", "events", "persistentvolumes", "persistentvolumeclaims", "services"]
     verbs: ["list"]
   - apiGroups: [""]
     resources: ["pods/log"]  # a subresource: reading logs is separate from reading pods
     verbs: ["get"]
+  - apiGroups: ["apps"]      # Deployments, StatefulSets, DaemonSets (for list_workloads)
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["list"]
+  - apiGroups: ["networking.k8s.io"]  # Ingresses (for list_exposed)
+    resources: ["ingresses"]
+    verbs: ["list"]
+  - apiGroups: ["argoproj.io"]  # Argo CD Applications (for argocd_apps)
+    resources: ["applications"]
+    verbs: ["list"]
