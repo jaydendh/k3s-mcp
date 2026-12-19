@@ -7,6 +7,7 @@
 # and use the variable named "app" inside it.
 
 import os
+import re
 import secrets
 from contextlib import asynccontextmanager
 
@@ -32,10 +33,12 @@ except config.ConfigException:
 v1 = client.CoreV1Api()  # Kubernetes API client for core resources (nodes, pods, events)
 apps = client.AppsV1Api()  # ...and for Deployments, StatefulSets and DaemonSets
 networking = client.NetworkingV1Api()  # ...and for Ingresses
+custom = client.CustomObjectsApi()  # ...and for custom resources (Argo CD Applications)
 
 API_TIMEOUT = 10        # seconds to wait for the Kubernetes API before giving up
 MAX_LOG_LINES = 100     # never send more than this many log lines to the model
 MAX_ITEMS = 200         # cap on items (nodes, pods, events...) returned in one call
+ARGOCD_NAMESPACE = "argocd"  # Argo CD keeps its Application objects in this namespace
 
 # Every tool is read-only; this hint tells MCP clients it changes nothing.
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
@@ -111,6 +114,58 @@ def _api_error(e: ApiException, what: str) -> ToolError:
     if e.status == 403:
         return ToolError(f"Not allowed to read {what} (RBAC: missing get/list permission).")
     return ToolError(f"Kubernetes API error reading {what}: {e.status} {e.reason}")
+
+
+# Longest text _hide_logins looks at. The patterns below are bounded on purpose:
+# without these limits a very long message made the matching take minutes.
+MAX_TEXT = 2000
+
+# When a Helm chart fails, Argo CD's error contains the whole command in backticks,
+# including values like --set adminPassword=... Everything from "`helm " up to the
+# "` failed" that ends the command is dropped (or to the end of the text if it was cut off).
+HELM_COMMAND = re.compile(r"`helm .*?(?=` failed|\Z)", re.DOTALL)
+
+# A login inside a URL: "://user:password@", "://token@" and also a single slash
+# ("https:/user:pw@host"). With "user:", the password may hold "/" or "@" and runs to
+# the last "@"; the (?!...) keeps a plain "host:8443/path" (a port) from counting as a login.
+URL_LOGIN = re.compile(
+    r""":(/+)(?:[^\s/:@\[]+:(?!\d{1,5}(?:[/?#\s'"`,;)]|\Z))\S*@|[^/\s]*@)"""
+)
+
+# A secret in the query of a URL, like ?private_token=abc or &sig=abc. The name is
+# kept and the value is replaced with ***.
+URL_TOKEN = re.compile(
+    r"""([?&][^=&\s]{0,40}(?:token|password|secret|sig|key|credential)[^=&\s]{0,40}=)[^&\s'"`]+""",
+    re.IGNORECASE,
+)
+
+
+def _hide_logins(text: str) -> str:
+    """Remove secrets from an error message or URL before it is returned.
+
+    Removes: the whole Helm command Argo CD quotes in an error (its --set values can be
+    secrets), "user:password@" or "token@" inside URLs (the password may contain "/" or
+    "@"), and the values of secret-looking query parameters (?token=, &sig=, ...).
+    The text is cut to MAX_TEXT characters first, dropping the last word, which could be
+    half a login. Text that is not a login (git@github.com:a/b, a port, a digest) stays.
+    """
+    text = HELM_COMMAND.sub("`helm ...", text)
+    if len(text) > MAX_TEXT:
+        # Drop the last, cut-off word too: it could be half a login.
+        text = re.sub(r"\S+\Z", "", text[:MAX_TEXT])
+    text = URL_LOGIN.sub(r":\1", text)
+    return URL_TOKEN.sub(r"\1***", text)
+
+
+def _short_revision(revision) -> str:
+    """Shorten a full 40-character commit ID to 7 characters. Anything else stays as it is.
+
+    A Helm chart's revision is a version like "45.10.12": cutting it would make it wrong.
+    """
+    revision = str(revision)
+    if len(revision) == 40 and all(c in "0123456789abcdefABCDEF" for c in revision):
+        return revision[:7]
+    return revision
 
 
 def _age(ts) -> str | None:
@@ -523,6 +578,94 @@ def list_exposed(namespace: str = "") -> list[dict]:
                 }
             )
     result.sort(key=lambda e: (e["namespace"], e["via"], e["service"] or ""))
+    return result[:MAX_ITEMS]
+
+
+@mcp.tool(annotations=READ_ONLY)
+def argocd_apps(only_problems: bool = False) -> list[dict]:
+    """Is Argo CD happy with my apps? Lists Argo CD Applications with their sync and health.
+
+    sync: "Synced" = the cluster matches what is in Git. "OutOfSync" = it differs.
+    health: "Healthy" = the app's pods and other parts are running fine.
+    "Degraded", "Progressing" or "Missing" mean something is wrong or still starting.
+    "Unknown" is shown when Argo CD has not reported yet (e.g. an app created seconds ago).
+    A problem is anything that is not both Synced and Healthy. Problems are listed first.
+    namespace: where the app is DEPLOYED (not where Argo CD keeps its Application object,
+    which is always "argocd"). This tool only reads Argo CD's own namespace.
+    revision: the Git commit (7 characters) or chart version Argo CD last compared the
+    cluster with. If the app is OutOfSync, it may not be deployed yet.
+    sources: the repository and path (or chart) the app is built from.
+    last_sync: when the last sync finished.
+    message: Argo CD's error, or the last sync's message if it did not succeed, else null.
+    An app that is not in this list is not managed by Argo CD.
+    only_problems: if true, leave out the apps that are Synced and Healthy.
+    """
+    try:
+        items = custom.list_namespaced_custom_object(
+            "argoproj.io", "v1alpha1", ARGOCD_NAMESPACE, "applications", _request_timeout=API_TIMEOUT
+        )["items"]
+    except ApiException as e:
+        # Name the resource that was denied, so the missing permission is clear.
+        raise _api_error(e, "applications.argoproj.io")
+
+    result = []
+    for item in items:
+        # Any part of status can be missing (or None) on an app created seconds ago,
+        # so every step falls back to an empty dict with "or {}".
+        status = item.get("status") or {}
+        spec = item.get("spec") or {}
+        sync = status.get("sync") or {}
+        operation = status.get("operationState") or {}
+
+        sync_status = sync.get("status") or "Unknown"
+        health = (status.get("health") or {}).get("status") or "Unknown"
+        problem = not (sync_status == "Synced" and health == "Healthy")
+        if only_problems and not problem:
+            continue
+
+        # With several sources Argo CD fills the list "revisions" instead of "revision".
+        revisions = sync.get("revisions") or ([sync["revision"]] if sync.get("revision") else [])
+        revision = ", ".join(_short_revision(r) for r in revisions) or None
+
+        # Only the repository, path and chart. Never anything else from a source:
+        # Helm parameters and values can hold secrets.
+        sources = []
+        for source in spec.get("sources") or ([spec["source"]] if spec.get("source") else []):
+            where = source.get("path") or source.get("chart")
+            sources.append(_hide_logins(f"{source.get('repoURL')} {where}" if where else str(source.get("repoURL"))))
+
+        # Argo CD's own errors first; otherwise the last sync's message if it didn't succeed.
+        condition_messages = [
+            c["message"] for c in status.get("conditions") or [] if c and c.get("message")
+        ]
+        if condition_messages:
+            message = "; ".join(condition_messages)
+        elif operation and operation.get("phase") != "Succeeded" and operation.get("message"):
+            message = operation["message"]
+        else:
+            message = None
+        if message:
+            # Hide logins BEFORE cutting: a cut in the middle could leave half a login behind.
+            message = _hide_logins(message)[:300]
+
+        result.append(
+            {
+                "name": item["metadata"]["name"],
+                # Where the app runs, not where its Application object lives.
+                "namespace": (spec.get("destination") or {}).get("namespace"),
+                "sync": sync_status,
+                "health": health,
+                "revision": revision,
+                "sources": sources,
+                "last_sync": operation.get("finishedAt"),
+                "message": message,
+                "_problem": problem,
+            }
+        )
+    # Problems first, so the cap below can never hide one.
+    result.sort(key=lambda a: (not a["_problem"], a["name"]))
+    for a in result:
+        del a["_problem"]
     return result[:MAX_ITEMS]
 
 
