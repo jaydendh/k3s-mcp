@@ -11,6 +11,7 @@ import re
 import secrets
 from contextlib import asynccontextmanager
 
+import urllib3
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from kubernetes import client, config
@@ -35,13 +36,17 @@ apps = client.AppsV1Api()  # ...and for Deployments, StatefulSets and DaemonSets
 networking = client.NetworkingV1Api()  # ...and for Ingresses
 custom = client.CustomObjectsApi()  # ...and for custom resources (Argo CD Applications)
 
-API_TIMEOUT = 10        # seconds to wait for the Kubernetes API before giving up
+API_TIMEOUT = 10        # seconds per try; the client tries up to 4 times, so a silent server takes ~40s
 MAX_LOG_LINES = 100     # never send more than this many log lines to the model
 MAX_ITEMS = 200         # cap on items (nodes, pods, events...) returned in one call
 ARGOCD_NAMESPACE = "argocd"  # Argo CD keeps its Application objects in this namespace
 
 # Every tool is read-only; this hint tells MCP clients it changes nothing.
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
+
+# The two kinds of failure when calling the Kubernetes API. ApiException: the API answered
+# with an error (403, 404...). HTTPError (from urllib3): it never answered (timeout, refused).
+API_ERRORS = (ApiException, urllib3.exceptions.HTTPError)
 
 # --- MCP server -------------------------------------------------------------
 mcp = MCPServer("k3s-mcp")
@@ -107,8 +112,17 @@ def healthz():
 
 
 # --- Helpers ---------------------------------------------------------------
-def _api_error(e: ApiException, what: str) -> ToolError:
-    """Turn a Kubernetes API error into a short message the model can act on."""
+def _api_error(e: ApiException | urllib3.exceptions.HTTPError, what: str) -> ToolError:
+    """Turn a Kubernetes API error into a short message the model can act on.
+
+    An error that is not an ApiException means the API never answered. Its text holds
+    internal addresses, so it is not repeated here.
+    """
+    if not isinstance(e, ApiException):
+        return ToolError(
+            f"The Kubernetes API could not be reached while reading {what}: it did not answer "
+            "or refused the connection. The cluster's control plane may be down."
+        )
     if e.status == 404:
         return ToolError(f"{what} not found.")
     if e.status == 403:
@@ -135,7 +149,7 @@ URL_LOGIN = re.compile(
 # A secret in the query of a URL, like ?private_token=abc or &sig=abc. The name is
 # kept and the value is replaced with ***.
 URL_TOKEN = re.compile(
-    r"""([?&][^=&\s]{0,40}(?:token|password|secret|sig|key|credential)[^=&\s]{0,40}=)[^&\s'"`]+""",
+    r"""([?&][^=&\s]{0,40}(?:token|pass|pwd|secret|sig|key|credential|auth|jwt)[^=&\s]{0,40}=)[^&\s'"`]+""",
     re.IGNORECASE,
 )
 
@@ -186,7 +200,7 @@ def list_nodes() -> list[dict]:
     """
     try:
         nodes = v1.list_node(_request_timeout=API_TIMEOUT).items
-    except ApiException as e:
+    except API_ERRORS as e:
         raise _api_error(e, "nodes")
 
     result = []
@@ -244,7 +258,7 @@ def list_pods(namespace: str = "", only_problems: bool = False) -> list[dict]:
             pods = v1.list_namespaced_pod(namespace, _request_timeout=API_TIMEOUT).items
         else:
             pods = v1.list_pod_for_all_namespaces(_request_timeout=API_TIMEOUT).items
-    except ApiException as e:
+    except API_ERRORS as e:
         raise _api_error(e, f"pods in namespace '{namespace}'" if namespace else "pods")
 
     result = []
@@ -300,8 +314,9 @@ def get_pod_logs(
             previous=previous,
             _request_timeout=API_TIMEOUT,
         )
-    except ApiException as e:
-        if e.status == 400:
+    except API_ERRORS as e:
+        # A connection error has no status, so only an ApiException can be a 400.
+        if isinstance(e, ApiException) and e.status == 400:
             # Usually: multiple containers and none chosen, or no previous run.
             raise ToolError(f"Could not read logs: {e.body}")
         raise _api_error(e, f"pod '{namespace}/{pod}'")
@@ -326,7 +341,7 @@ def recent_events(namespace: str = "", warnings_only: bool = True, limit: int = 
             events = v1.list_event_for_all_namespaces(
                 field_selector=selector, _request_timeout=API_TIMEOUT
             ).items
-    except ApiException as e:
+    except API_ERRORS as e:
         raise _api_error(e, "events")
 
     def when(ev):
@@ -356,7 +371,12 @@ def list_workloads(namespace: str = "", only_problems: bool = False) -> list[dic
     ready: "1/2" = 1 pod is ready out of the 2 wanted.
     updated: "1/2" = 1 pod runs the newest version out of the 2 wanted. Lower than
     wanted during a rollout, or when a rollout is stuck.
-    A workload is a problem when ready or updated is below the wanted number.
+    old_pods: how many pods still run the previous version. Kubernetes starts the new
+    pod before it removes the old one, so with one copy a broken new version leaves the
+    old pod running: ready "1/1" and updated "1/1" can still be a problem. Only old_pods
+    shows it (1 here). It is 0 when every pod runs the newest version.
+    A workload is a problem when ready or updated is below the wanted number, or when
+    old_pods is above 0.
     Scaled to zero is "0/0" and healthy. Problems are listed first.
     namespace: a namespace name, or leave empty for all namespaces.
     only_problems: if true, leave out the healthy workloads.
@@ -373,7 +393,7 @@ def list_workloads(namespace: str = "", only_problems: bool = False) -> list[dic
     ):
         try:
             items = list_all(field_selector=selector, _request_timeout=API_TIMEOUT).items
-        except ApiException as e:
+        except API_ERRORS as e:
             # Name the resource that was denied, so the missing permission is clear.
             raise _api_error(e, f"{resource}{in_ns}")
         for item in items:
@@ -384,12 +404,16 @@ def list_workloads(namespace: str = "", only_problems: bool = False) -> list[dic
                 wanted = status.desired_number_scheduled or 0
                 ready = status.number_ready or 0
                 updated = status.updated_number_scheduled or 0
+                total = status.current_number_scheduled or 0
             else:
                 # spec.replicas defaults to 1 when it isn't set.
                 wanted = 1 if item.spec.replicas is None else item.spec.replicas
                 ready = status.ready_replicas or 0
                 updated = status.updated_replicas or 0
-            problem = ready < wanted or updated < wanted
+                total = status.replicas or 0
+            # Pods that exist but are not on the newest version (never below 0).
+            old_pods = max(total - updated, 0)
+            problem = ready < wanted or updated < wanted or old_pods > 0
             if only_problems and not problem:
                 continue
             # Image names only: never the env values or arguments of the container.
@@ -401,6 +425,7 @@ def list_workloads(namespace: str = "", only_problems: bool = False) -> list[dic
                     "name": item.metadata.name,
                     "ready": f"{ready}/{wanted}",
                     "updated": f"{updated}/{wanted}",
+                    "old_pods": old_pods,
                     "images": images,
                     "_problem": problem,
                 }
@@ -419,7 +444,8 @@ def list_volumes(namespace: str = "") -> list[dict]:
     claim: "namespace/name" of the app's storage request, or null if the volume was never claimed.
     status "Released" means that claim was deleted and the volume was left behind: the
     claim name shown is the old one and no longer exists.
-    node: the node the data is tied to, or null when any node can use it.
+    node: the node the data is tied to, or null when the volume doesn't name one
+    (some volume types work from any node).
     reclaim_policy: what happens to the data when the claim is deleted.
     "Delete" ERASES the data with the claim; "Retain" keeps it.
     size: what was requested, not a limit and not the space in use.
@@ -434,14 +460,14 @@ def list_volumes(namespace: str = "") -> list[dict]:
     # here. They are filtered below by the namespace of their claim.
     try:
         volumes = v1.list_persistent_volume(_request_timeout=API_TIMEOUT).items
-    except ApiException as e:
+    except API_ERRORS as e:
         # Name the resource that was denied, so the missing permission is clear.
         raise _api_error(e, "persistentvolumes")
     try:
         claims = v1.list_persistent_volume_claim_for_all_namespaces(
             field_selector=selector, _request_timeout=API_TIMEOUT
         ).items
-    except ApiException as e:
+    except API_ERRORS as e:
         raise _api_error(e, f"persistentvolumeclaims{in_ns}")
 
     # A claim that is Bound is already shown through its volume, so only the
@@ -519,13 +545,13 @@ def list_exposed(namespace: str = "") -> list[dict]:
         ingresses = networking.list_ingress_for_all_namespaces(
             field_selector=selector, _request_timeout=API_TIMEOUT
         ).items
-    except ApiException as e:
+    except API_ERRORS as e:
         raise _api_error(e, f"ingresses{in_ns}")
     try:
         services = v1.list_service_for_all_namespaces(
             field_selector=selector, _request_timeout=API_TIMEOUT
         ).items
-    except ApiException as e:
+    except API_ERRORS as e:
         raise _api_error(e, f"services{in_ns}")
 
     result = []
@@ -597,14 +623,15 @@ def argocd_apps(only_problems: bool = False) -> list[dict]:
     sources: the repository and path (or chart) the app is built from.
     last_sync: when the last sync finished.
     message: Argo CD's error, or the last sync's message if it did not succeed, else null.
-    An app that is not in this list is not managed by Argo CD.
+    With only_problems false, an app that is not in this list is not managed by Argo CD.
+    With only_problems true, a missing app may simply be healthy.
     only_problems: if true, leave out the apps that are Synced and Healthy.
     """
     try:
         items = custom.list_namespaced_custom_object(
             "argoproj.io", "v1alpha1", ARGOCD_NAMESPACE, "applications", _request_timeout=API_TIMEOUT
         )["items"]
-    except ApiException as e:
+    except API_ERRORS as e:
         # Name the resource that was denied, so the missing permission is clear.
         raise _api_error(e, "applications.argoproj.io")
 

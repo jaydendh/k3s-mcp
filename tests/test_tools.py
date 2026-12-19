@@ -1,6 +1,8 @@
 import asyncio
+from types import SimpleNamespace
 
 import pytest
+import urllib3
 from kubernetes import client
 from kubernetes.client.rest import ApiException
 from mcp.server.mcpserver.exceptions import ToolError
@@ -60,8 +62,16 @@ def _template(image: str, env=None):
     )
 
 
-def make_deployment(name, wanted, ready, updated, env=None, namespace="default"):
-    """A fake Deployment. Pass None for ready/updated to mimic a status with no count."""
+SAME = object()  # "total pods = the wanted number", the usual case
+
+
+def make_deployment(name, wanted, ready, updated, env=None, namespace="default", total=SAME):
+    """A fake Deployment. Pass None for ready/updated/total to mimic a status with no count.
+
+    total is how many pods exist (status.replicas); it is more than wanted during a rollout.
+    """
+    if total is SAME:
+        total = wanted
     return client.V1Deployment(
         metadata=client.V1ObjectMeta(name=name, namespace=namespace),
         spec=client.V1DeploymentSpec(
@@ -69,7 +79,7 @@ def make_deployment(name, wanted, ready, updated, env=None, namespace="default")
             selector=client.V1LabelSelector(),
             template=_template(f"example/{name}:1", env),
         ),
-        status=client.V1DeploymentStatus(ready_replicas=ready, updated_replicas=updated),
+        status=client.V1DeploymentStatus(replicas=total, ready_replicas=ready, updated_replicas=updated),
     )
 
 
@@ -88,12 +98,15 @@ def make_statefulset(name, wanted, ready, updated):
     )
 
 
-def make_daemonset(name, wanted, ready, updated):
+def make_daemonset(name, wanted, ready, updated, scheduled=SAME):
+    """scheduled is how many pods exist (current_number_scheduled)."""
+    if scheduled is SAME:
+        scheduled = wanted
     return client.V1DaemonSet(
         metadata=client.V1ObjectMeta(name=name, namespace="default"),
         spec=client.V1DaemonSetSpec(selector=client.V1LabelSelector(), template=_template(f"example/{name}:1")),
         status=client.V1DaemonSetStatus(
-            current_number_scheduled=wanted,
+            current_number_scheduled=scheduled,
             desired_number_scheduled=wanted,
             number_misscheduled=0,
             number_ready=ready,
@@ -173,6 +186,52 @@ def test_list_workloads_never_returns_env_values(fake):
     env = [client.V1EnvVar(name="TOKEN", value="do-not-leak")]
     fake_apps(fake, [make_deployment("web", 1, 1, 1, env=env)])
     assert "do-not-leak" not in str(main.list_workloads())
+
+
+def test_list_workloads_shows_a_stuck_one_copy_deployment(fake):
+    # The new pod can't start, so Kubernetes keeps the old one: 1 ready and 1 updated, yet broken.
+    stuck = make_deployment("stuck", 1, 1, 1, total=2)
+    healthy = make_deployment("aaa-healthy", 1, 1, 1)
+    fake_apps(fake, [healthy, stuck])
+    everything = main.list_workloads()
+    assert everything[0]["name"] == "stuck"  # problems first, even though "aaa" sorts before it
+    assert (everything[0]["ready"], everything[0]["updated"], everything[0]["old_pods"]) == ("1/1", "1/1", 1)
+    assert everything[1]["old_pods"] == 0
+    assert [w["name"] for w in main.list_workloads(only_problems=True)] == ["stuck"]
+
+
+def test_list_workloads_scaling_down_is_not_a_problem(fake):
+    fake_apps(fake, [make_deployment("shrinking", 1, 3, 3, total=3)])
+    workload = main.list_workloads(only_problems=True)
+    assert workload == []
+
+
+def test_list_workloads_old_pods_for_each_kind(fake):
+    fake_apps(
+        fake,
+        [make_deployment("web", 3, 3, 1, total=4)],
+        [make_statefulset("db", 5, 5, 3)],
+        [make_daemonset("agent", 3, 3, 1)],
+    )
+    result = {w["kind"]: w["old_pods"] for w in main.list_workloads()}
+    assert result == {"Deployment": 3, "StatefulSet": 2, "DaemonSet": 2}
+
+
+def test_list_workloads_old_pods_is_zero_when_counts_are_missing(fake):
+    # The client's DaemonSet model refuses None counts, so build this one by hand.
+    # It looks like the real thing: Kubernetes leaves out a count that is zero.
+    bare_daemonset = SimpleNamespace(
+        metadata=SimpleNamespace(name="agent", namespace="default"),
+        spec=SimpleNamespace(template=_template("example/agent:1")),
+        status=SimpleNamespace(
+            desired_number_scheduled=None,
+            number_ready=None,
+            updated_number_scheduled=None,
+            current_number_scheduled=None,
+        ),
+    )
+    fake_apps(fake, [make_deployment("web", 0, None, None, total=None)], [], [bare_daemonset])
+    assert [w["old_pods"] for w in main.list_workloads()] == [0, 0]
 
 
 @pytest.mark.parametrize(
@@ -804,6 +863,10 @@ HELM_ERROR = (
         ("https://example.com/r.git?private_token=madeup1", ["madeup1"]),
         ("https://example.com/r?a=b&token=madeup2", ["madeup2"]),
         ("https://example.com/r?a=b&sig=madeup3&c=d", ["madeup3"]),
+        ("https://example.com/r?pass=madeup10", ["madeup10"]),
+        ("https://example.com/r?pwd=madeup11", ["madeup11"]),
+        ("https://example.com/r?auth=madeup12", ["madeup12"]),
+        ("https://example.com/r?jwt=madeup13", ["madeup13"]),
         ("`helm template . --set a=madeup4` failed", ["madeup4"]),
         ("`helm template . --set-string a=madeup5` failed", ["madeup5"]),
         ("`helm template . --set a=two words `and` madeup6` failed exit", ["madeup6", "words"]),
@@ -829,6 +892,7 @@ def test_hide_logins_keeps_the_useful_part_of_a_helm_error():
         "git@github.com:a/b",
         "http://[::1]:8080/a@b",
         "https://h.com/r?ref=main&timeout=90s",
+        "https://h.com/r?path=apps&depth=1",
         "Error: pass --set only once, see the docs",
     ],
 )
@@ -943,6 +1007,71 @@ def test_argocd_apps_explains_a_missing_permission(fake_custom):
     fake_custom(ApiException(status=403))
     with pytest.raises(ToolError, match=r"Not allowed to read applications\.argoproj\.io"):
         main.argocd_apps()
+
+
+# --- the Kubernetes API can't be reached --------------------------------------
+class AlwaysFails:
+    """Stands in for a Kubernetes API object: every call raises the given error."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def __getattr__(self, name):
+        def call(*args, **kwargs):
+            raise self.error
+
+        return call
+
+
+SECRET_ADDRESS = "10.9.8.7"
+
+# One entry per tool: the API object it uses (in main) and how to call it.
+EVERY_TOOL = [
+    ("v1", main.list_nodes, {}),
+    ("v1", main.list_pods, {}),
+    ("v1", main.get_pod_logs, {"namespace": "a", "pod": "b"}),
+    ("v1", main.recent_events, {}),
+    ("apps", main.list_workloads, {}),
+    ("v1", main.list_volumes, {}),
+    ("networking", main.list_exposed, {}),
+    ("custom", main.argocd_apps, {}),
+]
+
+
+def _connection_errors():
+    return [
+        urllib3.exceptions.MaxRetryError(None, f"https://{SECRET_ADDRESS}:6443/api/v1/nodes"),
+        urllib3.exceptions.ReadTimeoutError(None, f"https://{SECRET_ADDRESS}:6443/api/v1/nodes", "timed out"),
+    ]
+
+
+@pytest.mark.parametrize("api_name, tool, args", EVERY_TOOL, ids=[t[1].__name__ for t in EVERY_TOOL])
+@pytest.mark.parametrize("error", _connection_errors(), ids=["refused", "timeout"])
+def test_every_tool_explains_an_unreachable_api(monkeypatch, api_name, tool, args, error):
+    monkeypatch.setattr(main, api_name, AlwaysFails(error))
+    with pytest.raises(ToolError) as caught:
+        tool(**args)
+    message = str(caught.value)
+    assert "Kubernetes API could not be reached" in message
+    assert "control plane" in message
+    assert SECRET_ADDRESS not in message
+
+
+def test_the_403_and_404_messages_are_unchanged(monkeypatch):
+    monkeypatch.setattr(main, "v1", AlwaysFails(ApiException(status=403)))
+    with pytest.raises(ToolError) as caught:
+        main.list_nodes()
+    assert str(caught.value) == "Not allowed to read nodes (RBAC: missing get/list permission)."
+    monkeypatch.setattr(main, "v1", AlwaysFails(ApiException(status=404)))
+    with pytest.raises(ToolError) as caught:
+        main.get_pod_logs("a", "b")
+    assert str(caught.value) == "pod 'a/b' not found."
+
+
+def test_get_pod_logs_still_explains_a_400(monkeypatch):
+    monkeypatch.setattr(main, "v1", AlwaysFails(ApiException(status=400, reason="Bad Request")))
+    with pytest.raises(ToolError, match="Could not read logs"):
+        main.get_pod_logs("a", "b")
 
 
 def test_every_tool_is_registered_read_only():
