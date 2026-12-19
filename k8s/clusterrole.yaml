@@ -9,6 +9,8 @@
 #   recent_events   list_event_for_all_namespaces / namespaced list events
 #   list_workloads  list_{deployment,stateful_set,daemon_set}_for_all_namespaces
 #                                                              list deployments, statefulsets, daemonsets
+#   list_volumes    list_persistent_volume / list_persistent_volume_claim_for_all_namespaces
+#                                                              list persistentvolumes, persistentvolumeclaims
 #
 # Deliberately NO secrets, and no create/update/delete on anything.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -18,8 +20,8 @@ metadata:
   labels:
     app: k3s-mcp
 rules:
-  - apiGroups: [""]          # "" = the core API group (nodes, pods, events)
-    resources: ["nodes", "pods", "events"]
+  - apiGroups: [""]          # "" = the core API group (nodes, pods, events, volumes)
+    resources: ["nodes", "pods", "events", "persistentvolumes", "persistentvolumeclaims"]
     verbs: ["list"]
   - apiGroups: [""]
     resources: ["pods/log"]  # a subresource: reading logs is separate from reading pods

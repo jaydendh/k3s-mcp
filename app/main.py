@@ -356,4 +356,88 @@ def list_workloads(namespace: str = "", only_problems: bool = False) -> list[dic
     return result[:MAX_ITEMS]
 
 
+@mcp.tool(annotations=READ_ONLY)
+def list_volumes(namespace: str = "") -> list[dict]:
+    """Where is my data? Lists persistent volumes with the claim that uses each one.
+
+    claim: "namespace/name" of the app's storage request, or null if the volume was never claimed.
+    status "Released" means that claim was deleted and the volume was left behind: the
+    claim name shown is the old one and no longer exists.
+    node: the node the data is tied to, or null when any node can use it.
+    reclaim_policy: what happens to the data when the claim is deleted.
+    "Delete" ERASES the data with the claim; "Retain" keeps it.
+    size: what was requested, not a limit and not the space in use.
+    volume: the volume's name, or null for a claim still waiting for one (Pending).
+    Claims that are not Bound (Pending, Lost) are listed first.
+    namespace: a namespace name, or leave empty for all namespaces.
+    """
+    in_ns = f" in namespace '{namespace}'" if namespace else ""
+    selector = f"metadata.namespace={namespace}" if namespace else None
+
+    # Volumes belong to the cluster, not to a namespace, so they can't be narrowed
+    # here. They are filtered below by the namespace of their claim.
+    try:
+        volumes = v1.list_persistent_volume(_request_timeout=API_TIMEOUT).items
+    except ApiException as e:
+        # Name the resource that was denied, so the missing permission is clear.
+        raise _api_error(e, "persistentvolumes")
+    try:
+        claims = v1.list_persistent_volume_claim_for_all_namespaces(
+            field_selector=selector, _request_timeout=API_TIMEOUT
+        ).items
+    except ApiException as e:
+        raise _api_error(e, f"persistentvolumeclaims{in_ns}")
+
+    # A claim that is Bound is already shown through its volume, so only the
+    # others get their own entry. These are the ones waiting for storage.
+    waiting = []
+    for claim in claims:
+        if claim.status.phase == "Bound":
+            continue
+        # The selector already narrowed the list; checking again keeps the result right
+        # even if a server ignores it.
+        if namespace and claim.metadata.namespace != namespace:
+            continue
+        requests = claim.spec.resources.requests if claim.spec.resources else None
+        waiting.append(
+            {
+                "claim": f"{claim.metadata.namespace}/{claim.metadata.name}",
+                "status": claim.status.phase,
+                "size": (requests or {}).get("storage"),
+                "node": None,
+                "reclaim_policy": None,
+                "storage_class": claim.spec.storage_class_name,
+                "volume": None,
+            }
+        )
+    waiting.sort(key=lambda w: w["claim"])
+
+    bound = []
+    for pv in volumes:
+        ref = pv.spec.claim_ref
+        if namespace and (ref is None or ref.namespace != namespace):
+            continue
+        # The node is stored as a rule ("hostname is one of ..."). Join several with ", ".
+        nodes = []
+        required = pv.spec.node_affinity.required if pv.spec.node_affinity else None
+        for term in (required.node_selector_terms if required else None) or []:
+            for expr in term.match_expressions or []:
+                if expr.key == "kubernetes.io/hostname":
+                    nodes.extend(expr.values or [])
+        bound.append(
+            {
+                "claim": f"{ref.namespace}/{ref.name}" if ref else None,
+                "status": pv.status.phase,
+                "size": (pv.spec.capacity or {}).get("storage"),
+                "node": ", ".join(nodes) or None,
+                "reclaim_policy": pv.spec.persistent_volume_reclaim_policy,
+                "storage_class": pv.spec.storage_class_name,
+                "volume": pv.metadata.name,
+            }
+        )
+    # Volumes by claim name; volumes that were never claimed go last.
+    bound.sort(key=lambda v: (v["claim"] is None, v["claim"] or "", v["volume"]))
+    return (waiting + bound)[:MAX_ITEMS]
+
+
 app.mount("/", mcp_app)  # Mount the MCP app at the root path (MCP endpoint: /mcp)
