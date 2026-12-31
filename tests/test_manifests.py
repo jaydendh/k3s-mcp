@@ -2,8 +2,11 @@ from pathlib import Path
 
 import yaml
 
+from app import main
+
 # Found relative to this file, so the tests work from any current directory.
-CLUSTERROLE = Path(__file__).resolve().parent.parent / "k8s" / "clusterrole.yaml"
+K8S = Path(__file__).resolve().parent.parent / "k8s"
+CLUSTERROLE = K8S / "clusterrole.yaml"
 
 
 def rbac() -> set[tuple[str, str, str]]:
@@ -33,3 +36,11 @@ def test_clusterrole_grants_exactly_what_the_tools_use():
         ("networking.k8s.io", "ingresses", "list"),
         ("argoproj.io", "applications", "list"),
     }
+
+
+def test_server_answers_to_every_ingress_name():
+    # A name that is only in the Ingress gets 421 Misdirected Request.
+    ingress = yaml.safe_load((K8S / "ingress.yaml").read_text(encoding="utf-8"))
+    hosts = {rule["host"] for rule in ingress["spec"]["rules"]}
+    assert "mcp.lab.crimsonbadger.org" in hosts
+    assert hosts <= set(main.SECURITY.allowed_hosts)
