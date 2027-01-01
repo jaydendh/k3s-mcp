@@ -62,9 +62,10 @@ Then open `http://127.0.0.1:8000/healthz` (should return `{"ok": true}`) or `htt
 3. ✅ Real data from the Kubernetes API, plus `list_pods`, `get_pod_logs`, `recent_events`
 4. ✅ Bearer-token auth
 5. ✅ Non-root container image on GHCR: `ghcr.io/jaydendh/k3s-mcp`
-6. ✅ Kubernetes manifests in [`k8s/`](k8s/) (ServiceAccount, read-only ClusterRole, Deployment, Service, Ingress), running in the cluster at `mcp.home.lan` and connected to Claude Code
+6. ✅ Kubernetes manifests in [`k8s/`](k8s/) (ServiceAccount, read-only ClusterRole, Deployment, Service, Ingress), running in the cluster at `https://mcp.lab.crimsonbadger.org/mcp` (the old name `mcp.home.lan` still answers over `http`) and connected to Claude Code
 7. ✅ Argo CD deploys the `k8s/` folder (2026-12-19). It was first applied by hand with `kubectl apply -k k8s/`. To change the server: build and push a new image tag, bump `image:` in `k8s/deployment.yaml`, merge here, then update the commit ID in `kubernetes/apps/k3s-mcp/kustomization.yaml` in the Homelab repo.
 8. ✅ Version 0.2.0 adds `list_workloads`, `list_volumes`, `list_exposed` and `argocd_apps`, pressure and taints in `list_nodes`, and the tests
+9. ✅ Version 0.2.1 answers on `mcp.lab.crimsonbadger.org`, so the token travels encrypted
 
 **✅ Done (2026-12-10):** the k3s MCP server works end to end.
 

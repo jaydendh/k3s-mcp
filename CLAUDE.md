@@ -44,12 +44,16 @@ Order changed 2026-12-03: lesson 3 comes before lesson 2, because the homelab wa
 **🎉 PROJECT DONE (2026-12-10).** The k3s MCP server runs in the cluster and Claude Code connects to it. Next big thing: the OPNsense MCP, in its own repo.
 
 ## Where I'm at
-_Updated 2026-12-19_
+_Updated 2026-12-31_
 
-**Latest (2026-12-19):**
+**Latest (2026-12-31, edits typed by Claude at my request):**
+- The server gets the name `https://mcp.lab.crimsonbadger.org/mcp`, with the lab's Let's Encrypt certificate, so the token no longer crosses the network in plain text. The name is in `allowed_hosts` in `app/main.py` and in `k8s/ingress.yaml`; a test checks that the two match. `mcp.home.lan` stays until Claude uses the new name everywhere.
+- **Not live yet** as of this update: the cluster runs `0.2.0`. Next: build and push `0.2.1`, merge, update the commit ID in the Homelab repo, then change the address in Claude.
+
+**Earlier (2026-12-19):**
 - New tools (all read-only): `list_workloads` (Deployments, StatefulSets, DaemonSets: ready/updated counts), `list_volumes` (volumes and their claims), `list_exposed` (Ingresses, NodePort and LoadBalancer Services), `argocd_apps` (sync and health of Argo CD apps). `list_nodes` now shows pressure and taints. `argocd_apps` hides logins in URLs and Helm commands in error messages.
 - The repo now has tests (`tests/`) and pinned versions in `requirements.txt`. Run the tests on the Windows PC: `.venv\Scripts\python.exe -m pip install -r requirements-dev.txt` once, then `.venv\Scripts\python.exe -m pytest -q`.
-- **Not live yet** as of this update: the cluster still runs `0.1.1`. Next: build and push `0.2.0`, then update the commit ID in the Homelab repo.
+- `0.2.0` is live (seen in the cluster 2026-12-31).
 - **To change the server:** edit and run the tests; build and push a **new tag**; bump `image:` in `k8s/deployment.yaml`; merge here; then put the new commit's **full 40-character ID** (a short one fails) in `kubernetes/apps/k3s-mcp/kustomization.yaml` in the Homelab repo and merge that. Argo CD does the rest. Re-using a tag doesn't roll out.
 
 **Earlier (2026-12-10, on the Windows PC):**

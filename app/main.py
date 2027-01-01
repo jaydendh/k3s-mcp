@@ -53,11 +53,13 @@ mcp = MCPServer("k3s-mcp")
 
 # DNS-rebinding protection: only answer requests whose Host header is a name
 # this server is really reached by. Without this, the SDK allows only localhost,
-# and requests through Traefik (Host: mcp.home.lan) get 421 Misdirected Request.
+# and requests through Traefik (Host: mcp.lab.crimsonbadger.org) get
+# 421 Misdirected Request. Each name in k8s/ingress.yaml has to be here too.
 SECURITY = TransportSecuritySettings(
     enable_dns_rebinding_protection=True,
     allowed_hosts=[
-        "mcp.home.lan",    # through the Traefik Ingress (port 80, so no ":port")
+        "mcp.lab.crimsonbadger.org",    # through Traefik, over https (port 443, so no ":port")
+        "mcp.home.lan",    # the old name, over http (port 80)
         "127.0.0.1:*",     # my PC and kubectl port-forward
         "localhost:*",
         "[::1]:*",
